@@ -8,7 +8,6 @@ use embassy_stm32::{
     eth::{self, Ethernet, GenericPhy, PacketQueue, Sma},
     exti::{self, ExtiInput},
     gpio::{Level, Output, OutputType, Pull, Speed},
-    i2c::{self, I2c, Master},
     i2s::{self, I2S},
     interrupt,
     mode::{Async, Blocking},
@@ -19,25 +18,41 @@ use embassy_stm32::{
         Sysclk, VoltageScale, mux,
     },
     time::Hertz,
-    timer::{low_level::CountingMode, simple_pwm::{PwmPin, SimplePwm}},
+    timer::{
+        low_level::CountingMode,
+        simple_pwm::{PwmPin, SimplePwm},
+    },
     usart::{self, Uart},
 };
+use embassy_time::{Duration, block_for};
 
 const DEFAULT_MAC_ADDR: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 
-pub type EthDevice = Ethernet<'static, peripherals::ETH, GenericPhy<Sma<'static, peripherals::ETH_SMA>>>;
+pub type EthDevice =
+    Ethernet<'static, peripherals::ETH, GenericPhy<Sma<'static, peripherals::ETH_SMA>>>;
 
-// 绑定中断
+// 绑定中断 (包含 EXTI、ETH、FDCAN、USART/UART 及各 GPDMA 通道)
 bind_interrupts!(pub struct Irqs {
     EXTI13 => exti::InterruptHandler<interrupt::typelevel::EXTI13>;
-    EXTI14 => exti::InterruptHandler<interrupt::typelevel::EXTI14>;
     ETH => eth::InterruptHandler;
     FDCAN1_IT0 => can::IT0InterruptHandler<peripherals::FDCAN1>;
     FDCAN1_IT1 => can::IT1InterruptHandler<peripherals::FDCAN1>;
     FDCAN2_IT0 => can::IT0InterruptHandler<peripherals::FDCAN2>;
     FDCAN2_IT1 => can::IT1InterruptHandler<peripherals::FDCAN2>;
+    USART1 => usart::InterruptHandler<peripherals::USART1>;
+    USART6 => usart::InterruptHandler<peripherals::USART6>;
+    UART4 => usart::InterruptHandler<peripherals::UART4>;
+    UART5 => usart::InterruptHandler<peripherals::UART5>;
     GPDMA1_CHANNEL0 => dma::InterruptHandler<peripherals::GPDMA1_CH0>;
     GPDMA1_CHANNEL1 => dma::InterruptHandler<peripherals::GPDMA1_CH1>;
+    GPDMA1_CHANNEL3 => dma::InterruptHandler<peripherals::GPDMA1_CH3>;
+    GPDMA1_CHANNEL4 => dma::InterruptHandler<peripherals::GPDMA1_CH4>;
+    GPDMA1_CHANNEL5 => dma::InterruptHandler<peripherals::GPDMA1_CH5>;
+    GPDMA1_CHANNEL6 => dma::InterruptHandler<peripherals::GPDMA1_CH6>;
+    GPDMA1_CHANNEL7 => dma::InterruptHandler<peripherals::GPDMA1_CH7>;
+    GPDMA2_CHANNEL0 => dma::InterruptHandler<peripherals::GPDMA2_CH0>;
+    GPDMA2_CHANNEL1 => dma::InterruptHandler<peripherals::GPDMA2_CH1>;
+    GPDMA2_CHANNEL2 => dma::InterruptHandler<peripherals::GPDMA2_CH2>;
 });
 
 /// 板级外设与引脚集合，所有驱动均持有 `'static` 生命周期，便于直接拆分移交至各异步任务。
@@ -45,25 +60,21 @@ bind_interrupts!(pub struct Irqs {
 pub struct Board {
     // GPIO 输出
     pub en_amp: Output<'static>,
-    pub esp_en: Output<'static>,
     pub en_pc: Output<'static>,
     pub sw_nrst: Output<'static>,
     pub cat_nrst: Output<'static>,
 
     // 外部中断输入 (EXTI)
-    pub sw_int: ExtiInput<'static, Async>,
     pub cat_irq: ExtiInput<'static, Async>,
 
-    // 通信与外设驱动
+    // 通信与外设驱动 (均已启用异步 DMA / 中断驱动)
     pub eth: EthDevice,
     pub fdcan1: CanConfigurator<'static>,
     pub fdcan2: CanConfigurator<'static>,
-    pub usart1: Uart<'static, Blocking>,
-    pub usart6: Uart<'static, Blocking>,
-    pub uart4: Uart<'static, Blocking>,
-    pub uart5: Uart<'static, Blocking>,
-    pub uart7: Uart<'static, Blocking>,
-    pub i2c3: I2c<'static, Blocking, Master>,
+    pub usart1: Uart<'static, Async>,
+    pub usart6: Uart<'static, Async>,
+    pub uart4: Uart<'static, Async>,
+    pub uart5: Uart<'static, Async>,
     pub octospi1: Ospi<'static, peripherals::OCTOSPI1, Blocking>,
     pub i2s2: I2S<'static, u16>,
     pub ws2812_pwm: SimplePwm<'static, peripherals::TIM2>,
@@ -89,14 +100,18 @@ pub fn init() -> Board {
 
     let ws2812_ch1 = PwmPin::new(p.PA0, OutputType::PushPull);
 
+    // 初始化 PHY 之前先通过 SW_NRST (PC8) 完成硬件复位并释放，确保 MDIO 可响应
+    let mut sw_nrst = Output::new(p.PC8, Level::Low, Speed::Low);
+    block_for(Duration::from_millis(10));
+    sw_nrst.set_high();
+    block_for(Duration::from_millis(20));
+
     Board {
         en_amp: Output::new(p.PA3, Level::Low, Speed::Low),
-        esp_en: Output::new(p.PA15, Level::Low, Speed::Low),
         en_pc: Output::new(p.PB13, Level::Low, Speed::Low),
-        sw_nrst: Output::new(p.PC8, Level::Low, Speed::Low),
+        sw_nrst,
         cat_nrst: Output::new(p.PC14, Level::Low, Speed::Low),
 
-        sw_int: ExtiInput::new(p.PB14, p.EXTI14, Pull::None, Irqs),
         cat_irq: ExtiInput::new(p.PC13, p.EXTI13, Pull::None, Irqs),
 
         eth: Ethernet::new(
@@ -119,13 +134,46 @@ pub fn init() -> Board {
         fdcan1,
         fdcan2,
 
-        usart1: Uart::new_blocking(p.USART1, p.PA10, p.PA9, usart::Config::default()).unwrap(),
-        usart6: Uart::new_blocking(p.USART6, p.PC7, p.PC6, usart::Config::default()).unwrap(),
-        uart4: Uart::new_blocking(p.UART4, p.PC11, p.PC10, usart::Config::default()).unwrap(),
-        uart5: Uart::new_blocking(p.UART5, p.PD2, p.PC12, usart::Config::default()).unwrap(),
-        uart7: Uart::new_blocking(p.UART7, p.PB3, p.PB4, usart::Config::default()).unwrap(),
-
-        i2c3: I2c::new_blocking(p.I2C3, p.PA8, p.PC9, i2c::Config::default()),
+        usart1: Uart::new(
+            p.USART1,
+            p.PA10,
+            p.PA9,
+            p.GPDMA1_CH3,
+            p.GPDMA1_CH4,
+            Irqs,
+            usart::Config::default(),
+        )
+        .unwrap(),
+        usart6: Uart::new(
+            p.USART6,
+            p.PC7,
+            p.PC6,
+            p.GPDMA1_CH5,
+            p.GPDMA1_CH6,
+            Irqs,
+            usart::Config::default(),
+        )
+        .unwrap(),
+        uart4: Uart::new(
+            p.UART4,
+            p.PC11,
+            p.PC10,
+            p.GPDMA1_CH7,
+            p.GPDMA2_CH0,
+            Irqs,
+            usart::Config::default(),
+        )
+        .unwrap(),
+        uart5: Uart::new(
+            p.UART5,
+            p.PD2,
+            p.PC12,
+            p.GPDMA2_CH1,
+            p.GPDMA2_CH2,
+            Irqs,
+            usart::Config::default(),
+        )
+        .unwrap(),
 
         octospi1: Ospi::new_blocking_quadspi(
             p.OCTOSPI1,
@@ -203,12 +251,10 @@ fn clock_config() -> Config {
     config.rcc.mux.fdcan12sel = mux::Fdcansel::HSE; // 25 MHz
     config.rcc.mux.spi2sel = mux::Spi2sel::PLL2_P; // 125 MHz (I2S2)
     config.rcc.mux.octospi1sel = mux::Octospisel::HCLK4; // 250 MHz
-    config.rcc.mux.i2c3sel = mux::I2c34sel::PCLK3; // 250 MHz
     config.rcc.mux.usart1sel = mux::Usart1sel::PCLK2; // 250 MHz
     config.rcc.mux.usart6sel = mux::Usartsel::PCLK1; // 250 MHz
     config.rcc.mux.uart4sel = mux::Usartsel::PCLK1; // 250 MHz
     config.rcc.mux.uart5sel = mux::Usartsel::PCLK1; // 250 MHz
-    config.rcc.mux.uart7sel = mux::Usartsel::PCLK1; // 250 MHz
 
     config
 }
