@@ -1,31 +1,34 @@
 //! 板级硬件初始化模块 (MCU: STM32H563RGT6, 参考: PCB.ioc)
 
 use cortex_m::singleton;
-use embassy_stm32::can::{self, CanConfigurator};
-use embassy_stm32::dma;
-use embassy_stm32::eth::{self, Ethernet, GenericPhy, PacketQueue, Sma};
-use embassy_stm32::exti::{self, ExtiInput};
-use embassy_stm32::gpio::{Level, Output, OutputType, Pull, Speed};
-use embassy_stm32::i2c::{self, I2c, Master};
-use embassy_stm32::i2s::{self, I2S};
-use embassy_stm32::mode::{Async, Blocking};
-use embassy_stm32::ospi::{self, Ospi};
-use embassy_stm32::rcc::{
-    AHBPrescaler, APBPrescaler, Hse, HseMode, Pll, PllDiv, PllMul, PllPreDiv, PllSource, Sysclk,
-    VoltageScale, mux,
+use embassy_stm32::{
+    Config, Peri, bind_interrupts,
+    can::{self, CanConfigurator},
+    dma,
+    eth::{self, Ethernet, GenericPhy, PacketQueue, Sma},
+    exti::{self, ExtiInput},
+    gpio::{Level, Output, OutputType, Pull, Speed},
+    i2c::{self, I2c, Master},
+    i2s::{self, I2S},
+    interrupt,
+    mode::{Async, Blocking},
+    ospi::{self, Ospi},
+    peripherals,
+    rcc::{
+        AHBPrescaler, APBPrescaler, Hse, HseMode, Pll, PllDiv, PllMul, PllPreDiv, PllSource,
+        Sysclk, VoltageScale, mux,
+    },
+    time::Hertz,
+    timer::{low_level::CountingMode, simple_pwm::{PwmPin, SimplePwm}},
+    usart::{self, Uart},
 };
-use embassy_stm32::time::Hertz;
-use embassy_stm32::timer::low_level::CountingMode;
-use embassy_stm32::timer::simple_pwm::{PwmPin, SimplePwm};
-use embassy_stm32::usart::{self, Uart};
-use embassy_stm32::{Config, bind_interrupts, interrupt, peripherals};
 
 const DEFAULT_MAC_ADDR: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 
 pub type EthDevice = Ethernet<'static, peripherals::ETH, GenericPhy<Sma<'static, peripherals::ETH_SMA>>>;
 
 // 绑定中断
-bind_interrupts!(struct Irqs {
+bind_interrupts!(pub struct Irqs {
     EXTI13 => exti::InterruptHandler<interrupt::typelevel::EXTI13>;
     EXTI14 => exti::InterruptHandler<interrupt::typelevel::EXTI14>;
     ETH => eth::InterruptHandler;
@@ -34,6 +37,7 @@ bind_interrupts!(struct Irqs {
     FDCAN2_IT0 => can::IT0InterruptHandler<peripherals::FDCAN2>;
     FDCAN2_IT1 => can::IT1InterruptHandler<peripherals::FDCAN2>;
     GPDMA1_CHANNEL0 => dma::InterruptHandler<peripherals::GPDMA1_CH0>;
+    GPDMA1_CHANNEL1 => dma::InterruptHandler<peripherals::GPDMA1_CH1>;
 });
 
 /// 板级外设与引脚集合，所有驱动均持有 `'static` 生命周期，便于直接拆分移交至各异步任务。
@@ -63,6 +67,7 @@ pub struct Board {
     pub octospi1: Ospi<'static, peripherals::OCTOSPI1, Blocking>,
     pub i2s2: I2S<'static, u16>,
     pub ws2812_pwm: SimplePwm<'static, peripherals::TIM2>,
+    pub ws2812_dma: Peri<'static, peripherals::GPDMA1_CH1>,
 }
 
 /// 初始化板级时钟树与全部外设。
@@ -153,6 +158,7 @@ pub fn init() -> Board {
             Hertz::khz(800),
             CountingMode::EdgeAlignedUp,
         ),
+        ws2812_dma: p.GPDMA1_CH1,
     }
 }
 

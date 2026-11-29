@@ -13,6 +13,7 @@ dependencies = [
  "embassy-executor",
  "embassy-net",
  "embassy-stm32",
+ "embassy-sync",
  "embassy-time",
  "panic-probe",
 ]
