@@ -4,6 +4,7 @@
 mod board;
 mod driver;
 mod task;
+mod test;
 
 use cortex_m::singleton;
 use defmt::*;
@@ -28,6 +29,7 @@ async fn main(spawner: Spawner) {
         board::Irqs,
     );
     spawner.spawn(task::led::led_task(led).unwrap());
+    task::led::set_brightness(10);
     task::led::set_color(Rgb::BLUE);
 
     // 初始化以太网协议栈 (静态 IPv4)
@@ -36,16 +38,20 @@ async fn main(spawner: Spawner) {
         gateway: Some(Ipv4Address::new(192, 168, 1, 1)),
         dns_servers: Default::default(),
     });
-    let resources = singleton!(: StackResources<4> = StackResources::new()).unwrap();
+    let resources =
+        singleton!(: StackResources<{ test::STACK_RESOURCES }> = StackResources::new()).unwrap();
     let seed = 0x1234_5678_9abc_def0;
     let (stack, runner) = embassy_net::new(board.eth, net_config, resources, seed);
 
     spawner.spawn(task::net::net_task(runner).unwrap());
     spawner.spawn(task::net::net_status_task(stack).unwrap());
 
-    // 开启 PC 电源
+    // 关闭 PC 电源
     let mut en_pc = board.en_pc;
-    en_pc.set_high();
+    en_pc.set_low();
+
+    // 按需启动板级硬件自检/压测任务 (由 Cargo features 控制)
+    test::spawn_tests!(spawner, stack, board);
 
     loop {
         info!("heartbeat");

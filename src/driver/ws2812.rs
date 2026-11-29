@@ -32,6 +32,16 @@ impl Rgb {
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b }
     }
+
+    /// 按百分比 (`0..=100`) 缩放 RGB 亮度
+    pub const fn scale(self, brightness: u8) -> Self {
+        let p = if brightness > 100 { 100 } else { brightness } as u16;
+        Self {
+            r: (self.r as u16 * p / 100) as u8,
+            g: (self.g as u16 * p / 100) as u8,
+            b: (self.b as u16 * p / 100) as u8,
+        }
+    }
 }
 
 /// WS2812B 异步驱动，使用 `BUF_LEN = ws2812::buf_len(LED数量)` 静态分配波形缓冲
@@ -46,6 +56,7 @@ where
     irq: I,
     t0h: u16,
     t1h: u16,
+    brightness: u8,
     buf: [u16; BUF_LEN],
 }
 
@@ -70,8 +81,19 @@ where
             irq,
             t0h,
             t1h,
+            brightness: 100,
             buf: [0; BUF_LEN],
         }
+    }
+
+    /// 设置全局亮度百分比 (`0..=100`)
+    pub fn set_brightness(&mut self, percent: u8) {
+        self.brightness = percent.min(100);
+    }
+
+    /// 获取当前全局亮度百分比 (`0..=100`)
+    pub fn brightness(&self) -> u8 {
+        self.brightness
     }
 
     /// 写入一组 LED 颜色并异步等待 DMA 发送完成（含末尾复位信号）
@@ -80,8 +102,9 @@ where
         let count = colors.len().min(max_leds);
 
         for (led_idx, color) in colors[..count].iter().enumerate() {
+            let scaled = color.scale(self.brightness);
             // WS2812 字节序为 GRB，每字节 MSB 先发
-            let grb = [color.g, color.r, color.b];
+            let grb = [scaled.g, scaled.r, scaled.b];
             let base = led_idx * 24;
             for (byte_idx, &byte) in grb.iter().enumerate() {
                 for bit_idx in 0..8 {

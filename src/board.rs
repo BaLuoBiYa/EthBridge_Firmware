@@ -12,6 +12,7 @@ use embassy_stm32::{
     interrupt,
     mode::{Async, Blocking},
     ospi::{self, Ospi},
+    pac,
     peripherals,
     rcc::{
         AHBPrescaler, APBPrescaler, Hse, HseMode, Pll, PllDiv, PllMul, PllPreDiv, PllSource,
@@ -81,9 +82,18 @@ pub struct Board {
     pub ws2812_dma: Peri<'static, peripherals::GPDMA1_CH1>,
 }
 
+/// 启用 STM32H5 的 AHB 指令缓存 (ICACHE)，加速内部 Flash 取指。
+fn enable_icache() {
+    while pac::ICACHE.sr().read().busyf() {}
+    pac::ICACHE.cr().modify(|w| w.set_cacheinv(true));
+    while pac::ICACHE.sr().read().busyf() {}
+    pac::ICACHE.cr().modify(|w| w.set_en(true));
+}
+
 /// 初始化板级时钟树与全部外设。
 pub fn init() -> Board {
     let p = embassy_stm32::init(clock_config());
+    enable_icache();
 
     let eth_queue = singleton!(: PacketQueue<4, 4> = PacketQueue::new()).unwrap();
     let i2s_buf = singleton!(: [u16; 256] = [0u16; 256]).unwrap();
@@ -106,6 +116,23 @@ pub fn init() -> Board {
     sw_nrst.set_high();
     block_for(Duration::from_millis(20));
 
+    let eth = Ethernet::new(
+        eth_queue,
+        p.ETH,
+        Irqs,
+        p.PA1,  // ETH_RMII_REF_CLK
+        p.PA7,  // ETH_RMII_CRS_DV
+        p.PC4,  // ETH_RMII_RXD0
+        p.PC5,  // ETH_RMII_RXD1
+        p.PB12, // ETH_RMII_TXD0
+        p.PB15, // ETH_RMII_TXD1
+        p.PA5,  // ETH_RMII_TX_EN
+        DEFAULT_MAC_ADDR,
+        p.ETH_SMA,
+        p.PA2, // ETH_MDIO
+        p.PC1, // ETH_MDC
+    );
+
     Board {
         en_amp: Output::new(p.PA3, Level::Low, Speed::Low),
         en_pc: Output::new(p.PB13, Level::Low, Speed::Low),
@@ -114,22 +141,7 @@ pub fn init() -> Board {
 
         cat_irq: ExtiInput::new(p.PC13, p.EXTI13, Pull::None, Irqs),
 
-        eth: Ethernet::new(
-            eth_queue,
-            p.ETH,
-            Irqs,
-            p.PA1,  // ETH_RMII_REF_CLK
-            p.PA7,  // ETH_RMII_CRS_DV
-            p.PC4,  // ETH_RMII_RXD0
-            p.PC5,  // ETH_RMII_RXD1
-            p.PB12, // ETH_RMII_TXD0
-            p.PB15, // ETH_RMII_TXD1
-            p.PA5,  // ETH_RMII_TX_EN
-            DEFAULT_MAC_ADDR,
-            p.ETH_SMA,
-            p.PA2, // ETH_MDIO
-            p.PC1, // ETH_MDC
-        ),
+        eth,
 
         fdcan1,
         fdcan2,
@@ -175,16 +187,23 @@ pub fn init() -> Board {
         )
         .unwrap(),
 
-        octospi1: Ospi::new_blocking_quadspi(
-            p.OCTOSPI1,
-            p.PB2,  // OCTOSPI1_CLK
-            p.PB1,  // OCTOSPI1_IO0
-            p.PB0,  // OCTOSPI1_IO1
-            p.PC2,  // OCTOSPI1_IO2
-            p.PA6,  // OCTOSPI1_IO3
-            p.PB10, // OCTOSPI1_NCS
-            ospi::Config::default(),
-        ),
+        octospi1: {
+            let mut ospi_config = ospi::Config::default();
+            ospi_config.device_size = ospi::MemorySize::_64KiB;
+            ospi_config.clock_prescaler = 9; // 250 MHz / (9 + 1) = 25 MHz
+            ospi_config.sample_shifting = true;
+            ospi_config.fifo_threshold = ospi::FIFOThresholdLevel::_4Bytes;
+            Ospi::new_blocking_quadspi(
+                p.OCTOSPI1,
+                p.PB2,  // OCTOSPI1_CLK
+                p.PB1,  // OCTOSPI1_IO0
+                p.PB0,  // OCTOSPI1_IO1
+                p.PC2,  // OCTOSPI1_IO2
+                p.PA6,  // OCTOSPI1_IO3
+                p.PB10, // OCTOSPI1_NCS
+                ospi_config,
+            )
+        },
 
         i2s2: I2S::new_txonly_nomck(
             p.SPI2,
