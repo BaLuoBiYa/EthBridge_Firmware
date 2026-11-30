@@ -3,6 +3,7 @@
 
 mod board;
 mod driver;
+mod ethercat;
 mod task;
 mod test;
 
