@@ -1,26 +1,36 @@
-//! 以太网协议栈后台任务
+//! 二层以太网后台驱动任务与链路状态日志
 
 use defmt::info;
-use embassy_net::{Runner, Stack};
 
 use crate::board::EthDevice;
+use crate::net;
 
 #[embassy_executor::task]
-pub async fn net_task(mut runner: Runner<'static, EthDevice>) -> ! {
-    runner.run().await
+pub async fn net_task(eth: EthDevice) -> ! {
+    net::run(eth).await
 }
 
 #[embassy_executor::task]
-pub async fn net_status_task(stack: Stack<'static>) {
-    stack.wait_config_up().await;
-    if let Some(cfg) = stack.config_v4() {
-        info!("ETH IPv4 ready: {}", cfg.address);
-    }
+pub async fn net_status_task() -> ! {
+    let local_mac = net::wait_local_mac().await;
+    net::log_mac("ETH L2 local MAC", local_mac);
+    info!("ETH L2 EtherType: 0x{:04x}", net::ETHERTYPE);
+
     loop {
         info!("ETH waiting for link up...");
-        stack.wait_link_up().await;
+        net::wait_link_up().await;
         info!("ETH link UP!");
-        stack.wait_link_down().await;
+
+        embassy_futures::select::select(
+            async {
+                let peer = net::wait_peer_mac().await;
+                net::log_mac("ETH L2 peer MAC learned", peer);
+                net::wait_link_down().await;
+            },
+            net::wait_link_down(),
+        )
+        .await;
+
         info!("ETH link DOWN!");
     }
 }

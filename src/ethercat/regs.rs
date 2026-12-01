@@ -1,7 +1,5 @@
 //! ETG.1000 EtherCAT 从站控制器 (ESC) 标准寄存器表与协议数据结构
 
-#![allow(dead_code)]
-
 // 标准 ESC Core 寄存器地址 (0x0000..0x0FFF)
 pub const TYPE: u16 = 0x0000;
 pub const REVISION: u16 = 0x0001;

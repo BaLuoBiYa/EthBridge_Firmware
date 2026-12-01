@@ -1,92 +1,63 @@
-//! 以太网链路稳定性、时延与吞吐率基准测试任务
+//! 二层以太网链路时延与吞吐基准测试任务
 //!
-//! - UDP Echo (`:5000`): 测试 RTT 时延、抖动、丢包率与数据完整性
-//! - TCP RX Sink (`:5001`): 测试 PC -> STM32 下行吞吐率
-//! - TCP TX Source (`:5002`): 测试 STM32 -> PC 上行吞吐率
+//! 启动后可通过 Linux 发送发现帧 (`Kind=0x03, ChId=0xFF, Payload=[0x01]`) 动态获取以下三个通道的 `ch_id`：
+//! - `"bench:echo"` (`FrameKind::HighPrio`): 二层高优回环测试（RTT 时延与抖动）
+//! - `"bench:sink"` (`FrameKind::Normal`): 二层下行吞吐压测（Linux -> STM32）
+//! - `"bench:source"` (`FrameKind::Normal`): 二层上行吞吐压测（首字节非 0 启动打流，`0` 停止）
 
-use defmt::{info, warn};
-use embassy_net::Stack;
-use embassy_net::tcp::TcpSocket;
-use embassy_net::udp::{PacketMetadata, UdpSocket};
+use defmt::info;
 
-pub const UDP_ECHO_PORT: u16 = 5000;
-pub const TCP_RX_SINK_PORT: u16 = 5001;
-pub const TCP_TX_SOURCE_PORT: u16 = 5002;
+use crate::net::{self, FrameKind, MAX_PAYLOAD_LEN};
+
+pub const NAME_ECHO: &str = "bench:echo";
+pub const NAME_SINK: &str = "bench:sink";
+pub const NAME_SOURCE: &str = "bench:source";
 
 #[embassy_executor::task]
-pub async fn udp_echo_task(stack: Stack<'static>) -> ! {
-    let mut rx_meta = [PacketMetadata::EMPTY; 8];
-    let mut tx_meta = [PacketMetadata::EMPTY; 8];
-    let mut rx_buf = [0u8; 2048];
-    let mut tx_buf = [0u8; 2048];
-    let mut pkt_buf = [0u8; 1536];
-
-    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
-    socket.bind(UDP_ECHO_PORT).unwrap();
-    info!("net_bench: UDP echo listening on :{}", UDP_ECHO_PORT);
+pub async fn l2_echo_task() -> ! {
+    let port = net::register(FrameKind::HighPrio, NAME_ECHO);
+    info!("net_bench: {} registered as ch_id={}", NAME_ECHO, port.id());
 
     loop {
-        match socket.recv_from(&mut pkt_buf).await {
-            Ok((n, meta)) => {
-                if let Err(e) = socket.send_to(&pkt_buf[..n], meta.endpoint).await {
-                    warn!("net_bench: udp send_to error: {:?}", e);
-                }
-            }
-            Err(e) => {
-                warn!("net_bench: udp recv_from error: {:?}", e);
-            }
-        }
+        let pkt = port.recv().await;
+        port.send_to(pkt.src_mac(), pkt.payload()).await;
     }
 }
 
 #[embassy_executor::task]
-pub async fn tcp_rx_sink_task(stack: Stack<'static>) -> ! {
-    let mut rx_buffer = [0u8; 16384];
-    let mut tx_buffer = [0u8; 1024];
-    let mut read_buf = [0u8; 4096];
+pub async fn l2_rx_sink_task() -> ! {
+    let port = net::register(FrameKind::Normal, NAME_SINK);
+    info!("net_bench: {} registered as ch_id={}", NAME_SINK, port.id());
 
     loop {
-        let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
-        socket.set_timeout(Some(embassy_time::Duration::from_secs(10)));
-
-        if let Err(e) = socket.accept(TCP_RX_SINK_PORT).await {
-            warn!("net_bench: tcp sink accept error: {:?}", e);
-            continue;
-        }
-
-        loop {
-            match socket.read(&mut read_buf).await {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(_) => break,
-            }
-        }
-        socket.close();
+        let _ = port.recv().await;
     }
 }
 
 #[embassy_executor::task]
-pub async fn tcp_tx_source_task(stack: Stack<'static>) -> ! {
-    let mut rx_buffer = [0u8; 1024];
-    let mut tx_buffer = [0u8; 16384];
-    let payload = [0xA5u8; 4096];
+pub async fn l2_tx_source_task() -> ! {
+    let port = net::register(FrameKind::Normal, NAME_SOURCE);
+    let payload = [0xA5u8; MAX_PAYLOAD_LEN];
+    info!("net_bench: {} registered as ch_id={}", NAME_SOURCE, port.id());
 
     loop {
-        let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
-        socket.set_timeout(Some(embassy_time::Duration::from_secs(10)));
-
-        if let Err(e) = socket.accept(TCP_TX_SOURCE_PORT).await {
-            warn!("net_bench: tcp source accept error: {:?}", e);
+        let trigger = port.recv().await;
+        if trigger.payload().first() == Some(&0) {
             continue;
         }
+        let target_mac = trigger.src_mac();
 
-        loop {
-            match socket.write(&payload).await {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(_) => break,
+        info!("net_bench: source streaming started");
+        while net::is_link_up() {
+            if let Some(cmd) = port.try_recv()
+                && cmd.payload().first() == Some(&0)
+            {
+                break;
+            }
+            if !port.send_to(target_mac, &payload).await {
+                break;
             }
         }
-        socket.abort();
+        info!("net_bench: source streaming stopped");
     }
 }

@@ -1,7 +1,5 @@
 //! LAN9252 4 线 SQI 物理传输层：系统 CSR、ESC 间接窗口与 PRAM FIFO 搬运
 
-#![allow(dead_code)]
-
 use embassy_stm32::ospi::{AddressSize, DummyCycles, OspiError, OspiWidth, TransferConfig};
 
 use super::{

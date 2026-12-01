@@ -7,8 +7,6 @@
 //!
 //! 标准 ETG.1000 ESC 寄存器、状态机与 SyncManager 操作位于 `crate::ethercat`。
 
-#![allow(dead_code)]
-
 mod bus;
 pub mod regs;
 

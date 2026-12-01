@@ -23,11 +23,28 @@ use embassy_stm32::{
         low_level::CountingMode,
         simple_pwm::{PwmPin, SimplePwm},
     },
+    uid,
     usart::{self, Uart},
 };
 use embassy_time::{Duration, block_for};
 
-const DEFAULT_MAC_ADDR: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+/// 基于芯片唯一 96-bit UID 生成确定性的本地管理单播 MAC 地址 (`02:xx:xx:xx:xx:xx`)
+pub fn unique_mac_addr() -> [u8; 6] {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+    let mut hash = FNV_OFFSET;
+    for b in uid::uid() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    let h = hash.to_le_bytes();
+    let mut mac = [0x02, h[0], h[1], h[2], h[3], h[4]];
+    if (mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0 {
+        mac[5] = 0x01;
+    }
+    mac
+}
 
 pub type EthDevice =
     Ethernet<'static, peripherals::ETH, GenericPhy<Sma<'static, peripherals::ETH_SMA>>>;
@@ -95,7 +112,7 @@ pub fn init() -> Board {
     let p = embassy_stm32::init(clock_config());
     enable_icache();
 
-    let eth_queue = singleton!(: PacketQueue<4, 4> = PacketQueue::new()).unwrap();
+    let eth_queue = singleton!(: PacketQueue<8, 8> = PacketQueue::new()).unwrap();
     let i2s_buf = singleton!(: [u16; 256] = [0u16; 256]).unwrap();
 
     let mut fdcan1 = CanConfigurator::new(p.FDCAN1, p.PB8, p.PB7, Irqs);
@@ -127,7 +144,7 @@ pub fn init() -> Board {
         p.PB12, // ETH_RMII_TXD0
         p.PB15, // ETH_RMII_TXD1
         p.PA5,  // ETH_RMII_TX_EN
-        DEFAULT_MAC_ADDR,
+        unique_mac_addr(),
         p.ETH_SMA,
         p.PA2, // ETH_MDIO
         p.PC1, // ETH_MDC

@@ -1,7 +1,5 @@
 //! LAN9252 芯片专有 SQI 指令、系统级 CSR 地址/位掩码及错误类型
 
-#![allow(dead_code)]
-
 use embassy_stm32::ospi::OspiError;
 
 // SQI 串行命令字

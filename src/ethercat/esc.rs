@@ -1,7 +1,5 @@
 //! 与具体芯片无关的 EtherCAT 从站控制器 (ESC) 总线抽象与通用协议操作
 
-#![allow(dead_code)]
-
 use super::regs::{self, AlControl, AlState, SyncManager};
 
 mod sealed {

@@ -9,8 +9,6 @@ pub mod net_bench;
 #[cfg(feature = "rs485-test")]
 pub mod rs485;
 
-pub const STACK_RESOURCES: usize = if cfg!(feature = "net-bench") { 6 } else { 4 };
-
 #[cfg(any(
     feature = "net-bench",
     feature = "rs485-test",
@@ -20,7 +18,6 @@ pub const STACK_RESOURCES: usize = if cfg!(feature = "net-bench") { 6 } else { 4
 #[embassy_executor::task]
 pub async fn test_task(
     #[cfg(feature = "net-bench")] spawner: embassy_executor::Spawner,
-    #[cfg(feature = "net-bench")] stack: embassy_net::Stack<'static>,
     #[cfg(feature = "rs485-test")] usart1: embassy_stm32::usart::Uart<'static, embassy_stm32::mode::Async>,
     #[cfg(feature = "rs485-test")] usart6: embassy_stm32::usart::Uart<'static, embassy_stm32::mode::Async>,
     #[cfg(feature = "rs485-test")] uart4: embassy_stm32::usart::Uart<'static, embassy_stm32::mode::Async>,
@@ -36,9 +33,9 @@ pub async fn test_task(
 ) {
     #[cfg(feature = "net-bench")]
     {
-        spawner.spawn(net_bench::udp_echo_task(stack).unwrap());
-        spawner.spawn(net_bench::tcp_rx_sink_task(stack).unwrap());
-        spawner.spawn(net_bench::tcp_tx_source_task(stack).unwrap());
+        spawner.spawn(net_bench::l2_echo_task().unwrap());
+        spawner.spawn(net_bench::l2_rx_sink_task().unwrap());
+        spawner.spawn(net_bench::l2_tx_source_task().unwrap());
     }
 
     #[cfg(feature = "lan9252-test")]
@@ -53,7 +50,7 @@ pub async fn test_task(
 
 /// 在 `main` 中以单行方式启动已启用的测试任务，未启用任何测试 feature 时不占用任何外设与代码。
 macro_rules! spawn_tests {
-    ($spawner:expr, $stack:expr, $board:expr) => {
+    ($spawner:expr, $board:expr) => {
         #[cfg(any(
             feature = "net-bench",
             feature = "rs485-test",
@@ -65,8 +62,6 @@ macro_rules! spawn_tests {
                 crate::test::test_task(
                     #[cfg(feature = "net-bench")]
                     $spawner,
-                    #[cfg(feature = "net-bench")]
-                    $stack,
                     #[cfg(feature = "rs485-test")]
                     $board.usart1,
                     #[cfg(feature = "rs485-test")]
