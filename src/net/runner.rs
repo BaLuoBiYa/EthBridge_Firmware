@@ -36,11 +36,13 @@ const RX_POLL_BUDGET: usize = 16;
 pub struct Packet {
     pub(super) peer_mac: MacAddr,
     pub(super) kind: FrameKind,
-    pub(super) ch_id: u8,
     pub(super) payload_len: u16,
-    _pad: u16,
+    pub(super) ch_id: u8,
+    _pad: u8,
     pub(super) payload_buf: [u8; MAX_PAYLOAD_LEN],
 }
+
+const _: () = assert!(core::mem::offset_of!(Packet, payload_buf) == 12);
 
 impl Packet {
     pub(super) fn new(
@@ -55,8 +57,8 @@ impl Packet {
         let mut pkt = Self {
             peer_mac,
             kind,
-            ch_id,
             payload_len: payload.len() as u16,
+            ch_id,
             _pad: 0,
             payload_buf: [0; MAX_PAYLOAD_LEN],
         };
@@ -70,10 +72,16 @@ impl Packet {
         self.peer_mac
     }
 
-    /// 帧头分类 (`Normal` / `HighPrio` / `Config`)
+    /// 帧分类 (`HighPrio` / `Normal` / `Config`)
     #[inline]
     pub const fn kind(&self) -> FrameKind {
         self.kind
+    }
+
+    /// 对应的以太网 `EtherType` (`0x88B5` / `0x88B6` / `0x88B7`)
+    #[inline]
+    pub const fn ethertype(&self) -> u16 {
+        self.kind.ethertype()
     }
 
     /// 1 字节通道 ID (`0..MAX_CHANNELS` 或 `CH_SYSTEM`)
@@ -217,8 +225,8 @@ fn reply_discovery(dst_mac: MacAddr) {
     let mut pkt = Packet {
         peer_mac: dst_mac,
         kind: FrameKind::Config,
-        ch_id: CH_SYSTEM,
         payload_len: 0,
+        ch_id: CH_SYSTEM,
         _pad: 0,
         payload_buf: [0; MAX_PAYLOAD_LEN],
     };

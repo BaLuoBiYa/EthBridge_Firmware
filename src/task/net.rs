@@ -14,7 +14,12 @@ pub async fn net_task(eth: EthDevice) -> ! {
 pub async fn net_status_task() -> ! {
     let local_mac = net::wait_local_mac().await;
     net::log_mac("ETH L2 local MAC", local_mac);
-    info!("ETH L2 EtherType: 0x{:04x}", net::ETHERTYPE);
+    info!(
+        "ETH L2 EtherTypes: HighPrio=0x{:04x}, Normal=0x{:04x}, Config=0x{:04x}",
+        net::ETHERTYPE_HIGH_PRIO,
+        net::ETHERTYPE_NORMAL,
+        net::ETHERTYPE_CONFIG,
+    );
 
     loop {
         info!("ETH waiting for link up...");

@@ -1,11 +1,13 @@
 //! 极简可移植二层以太网外设透传层
 //!
 //! ## 工作机制
-//! 1. **板级无关动态注册**：各外设任务启动时调用 [`register`] 注册可读名称（如 `"usart1:rs485"`），
+//! 1. **多 `EtherType` 优先级隔离**：通过独立的 `EtherType`（`0x88B5` 实时高优、`0x88B6` 普通数据、
+//!    `0x88B7` 配置发现）在链路层直接分流，方便 Linux 上位机绑定不同 Socket / 接口分类处理。
+//! 2. **板级无关动态注册**：各外设任务启动时调用 [`register`] 注册可读名称（如 `"usart1:rs485"`），
 //!    自动获得递增的 1B `ch_id` 与专属收发句柄 [`Port`]。移植到不同板卡时无需手改通道枚举。
-//! 2. **配置帧自动名字发现**：Linux 上位机上电发送一帧 `Config + CH_SYSTEM(0xFF)` 查询请求，
-//!    底层 `runner` 自动回复完整 `(ch_id, kind, "name:type")` 映射表。
-//! 3. **数据帧定长极速转发**：实时收发仅携带 1 字节 `ch_id`（帧头固定 20B，载荷 4 字节对齐），
+//! 3. **配置帧自动名字发现**：Linux 上位机上电发送一帧 `0x88B7 (Config) + CH_SYSTEM(0xFF)` 查询请求，
+//!    底层 `runner` 自动回复完整 `(ch_id, ethertype, "name:type")` 映射表。
+//! 4. **数据帧定长极速转发**：实时收发仅携带 1 字节 `ch_id`（帧头固定 20B，载荷 4 字节对齐），
 //!    接收端 `O(1)` 数组下标直接分发，发送端 `HighPrio`（EtherCAT）严格优先抢占。
 
 #![forbid(unsafe_code)]
@@ -18,8 +20,9 @@ use defmt::info;
 
 #[allow(unused_imports)]
 pub use self::frame::{
-    BROADCAST_MAC, CH_SYSTEM, CMD_DISCOVER, CMD_DISCOVER_RSP, ChannelDesc, ETHERTYPE, FrameKind,
-    FrameView, MAX_PAYLOAD_LEN, MacAddr, TOTAL_HDR_LEN,
+    BROADCAST_MAC, CH_SYSTEM, CMD_DISCOVER, CMD_DISCOVER_RSP, ChannelDesc, ETHERTYPE_CONFIG,
+    ETHERTYPE_HIGH_PRIO, ETHERTYPE_NORMAL, FrameKind, FrameView, MAX_PAYLOAD_LEN, MacAddr,
+    TOTAL_HDR_LEN,
 };
 #[allow(unused_imports)]
 pub use self::runner::{ConfigReceiver, MAX_CHANNELS, Packet, RxReceiver, run};
@@ -44,6 +47,12 @@ impl Port {
     #[inline]
     pub const fn kind(&self) -> FrameKind {
         self.kind
+    }
+
+    /// 获取该端口默认使用的以太网 `EtherType` (`0x88B5` 或 `0x88B6`)
+    #[inline]
+    pub const fn ethertype(&self) -> u16 {
+        self.kind.ethertype()
     }
 
     /// 异步等待接收一帧发往本外设的数据
