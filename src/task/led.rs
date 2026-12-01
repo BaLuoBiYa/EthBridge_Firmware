@@ -26,7 +26,7 @@ static LED_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// 更新 LED 颜色（保留当前亮度，无锁非阻塞，可在任意任务中调用）
 pub fn set_color(color: Rgb) {
     let rgb_bits = pack(color, 0);
-    let _ = LED_STATE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+    let _ = LED_STATE.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
         Some((old & 0xFF00_0000) | rgb_bits)
     });
     LED_SIGNAL.signal(());
@@ -35,7 +35,7 @@ pub fn set_color(color: Rgb) {
 /// 更新 LED 亮度百分比 `0..=100`（保留当前颜色，无锁非阻塞，可在任意任务中调用）
 pub fn set_brightness(percent: u8) {
     let p = percent.min(100) as u32;
-    let _ = LED_STATE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+    let _ = LED_STATE.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
         Some((old & 0x00FF_FFFF) | (p << 24))
     });
     LED_SIGNAL.signal(());
