@@ -3,8 +3,7 @@
 //! 仅操作 2 个外设：`FLASH`（含 ECC NMI 容错与 `SWAP_BANK`）、`IWDG` 及 Cortex-M33 内核寄存器。
 
 use core::arch::asm;
-use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, Ordering, fence};
+use core::{ptr::{read_volatile, write_volatile}, sync::atomic::{AtomicBool, Ordering, fence}};
 
 use boot_meta::layout::{
     BOOTLOADER_SECTORS, BOOTLOADER_SIZE, FLASH_BASE, FLASH_WRITE_SIZE, INACTIVE_BANK_BASE,
