@@ -99,6 +99,14 @@ pub struct Board {
     pub ws2812_dma: Peri<'static, peripherals::GPDMA1_CH1>,
 }
 
+/// 刷新硬件独立看门狗 IWDG 计数器（未启动 IWDG 时为空操作）
+#[inline]
+pub fn feed_iwdg() {
+    pac::IWDG
+        .kr()
+        .write(|w| w.set_key(pac::iwdg::vals::Key::RESET));
+}
+
 /// 启用 STM32H5 的 AHB 指令缓存 (ICACHE)，加速内部 Flash 取指。
 fn enable_icache() {
     while pac::ICACHE.sr().read().busyf() {}

@@ -18,6 +18,7 @@ can-test = []
 lan9252-test = []
 
 [dependencies]
+boot-meta.workspace = true
 cortex-m.workspace = true
 cortex-m-rt.workspace = true
 defmt.workspace = true

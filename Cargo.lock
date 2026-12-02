@@ -6,6 +6,7 @@ version = 4
 name = "Firmware"
 version = "0.1.0"
 dependencies = [
+ "boot-meta",
  "cortex-m",
  "cortex-m-rt",
  "defmt 1.2.0",
