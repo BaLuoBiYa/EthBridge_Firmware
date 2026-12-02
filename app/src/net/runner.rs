@@ -1,21 +1,19 @@
 //! 二层以太网收发调度任务：O(1) 通道索引分发 + 双优先级发送 + 自动通道发现应答
 
-use core::cell::RefCell;
-use core::future::poll_fn;
-use core::pin::pin;
-use core::task::Poll;
+use core::{cell::RefCell, future::poll_fn, pin::pin, task::Poll};
 
 use embassy_net_driver::{Driver, HardwareAddress, LinkState, RxToken, TxToken};
-use embassy_sync::blocking_mutex::Mutex;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::{Channel, Receiver};
-use embassy_sync::waitqueue::AtomicWaker;
-use embassy_sync::watch::Watch;
+use embassy_sync::{
+    blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
+    channel::{Channel, Receiver},
+    waitqueue::AtomicWaker,
+    watch::Watch,
+};
 use embassy_time::{Duration, Instant, Timer};
 
 use super::frame::{
-    BROADCAST_MAC, CH_SYSTEM, ChannelDesc, FrameKind, MAX_PAYLOAD_LEN, MacAddr, TOTAL_HDR_LEN,
-    decode, encode, encode_discovery_rsp, is_discovery_req, is_unicast_mac,
+    BROADCAST_MAC, ChannelDesc, FrameKind, MAX_PAYLOAD_LEN, MacAddr, TOTAL_HDR_LEN, decode, encode,
+    is_unicast_mac,
 };
 
 /// 单块板卡最大支持注册的外设通道数 (`ch_id` 范围 `0..MAX_CHANNELS`)
@@ -220,29 +218,6 @@ pub(super) fn try_enqueue_tx(
     ok
 }
 
-/// 构建并排入通道发现应答帧
-fn reply_discovery(dst_mac: MacAddr) {
-    let mut pkt = Packet {
-        peer_mac: dst_mac,
-        kind: FrameKind::Config,
-        payload_len: 0,
-        ch_id: CH_SYSTEM,
-        _pad: 0,
-        payload_buf: [0; MAX_PAYLOAD_LEN],
-    };
-
-    let len = REGISTRY.lock(|cell| {
-        let reg = cell.borrow();
-        let iter = reg.entries[..reg.count].iter().filter_map(|&e| e);
-        encode_discovery_rsp(&mut pkt.payload_buf, iter)
-    });
-    pkt.payload_len = len as u16;
-
-    if TX_NORM.try_send(pkt).is_ok() {
-        TX_WAKER.wake();
-    }
-}
-
 /// 驱动网卡硬件 DMA 收发的主循环
 pub async fn run<D: Driver>(mut driver: D) -> ! {
     let local_mac = match driver.hardware_address() {
@@ -284,19 +259,22 @@ pub async fn run<D: Driver>(mut driver: D) -> ! {
                     return;
                 };
 
-                if is_unicast_mac(frame.src_mac)
+                let should_learn_peer = match frame.kind {
+                    FrameKind::HighPrio | FrameKind::Normal => true,
+                    FrameKind::Config => {
+                        frame.payload.len() >= 2
+                            && (u16::from_le_bytes([frame.payload[0], frame.payload[1]]) & 0x1000)
+                                != 0
+                    }
+                };
+                if should_learn_peer
+                    && is_unicast_mac(frame.src_mac)
                     && PEER_WATCH.try_get().flatten() != Some(frame.src_mac)
                 {
                     PEER_WATCH.sender().send(Some(frame.src_mac));
                 }
 
-                // Linux 查询外设通道表：底层自动回复，无需业务层介入
-                if is_discovery_req(&frame) {
-                    reply_discovery(frame.src_mac);
-                    return;
-                }
-
-                // 其余配置帧统一投入 RX_CONFIG 队列
+                // 全部 0x88B7 控制帧统一投入 RX_CONFIG 队列，由控制面路由任务解析分发
                 if frame.kind == FrameKind::Config {
                     if let Some(pkt) =
                         Packet::new(frame.src_mac, frame.kind, frame.ch_id, frame.payload)

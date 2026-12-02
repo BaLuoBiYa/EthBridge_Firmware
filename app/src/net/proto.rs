@@ -1,0 +1,158 @@
+//! `0x88B7` 控制面协议常量、应答封装与 `NODE_*` 载荷编解码（无状态、可复用于各业务任务）
+
+use super::{FrameKind, MAX_CHANNELS, MAX_PAYLOAD_LEN, MacAddr, channel_desc, send_raw};
+
+pub const CTRL_HDR_LEN: usize = 8;
+
+pub const ROLE_MASK: u16 = 0xC000;
+pub const ROLE_REQ: u16 = 0x0000;
+pub const ROLE_ACK: u16 = 0x8000;
+pub const ROLE_NACK: u16 = 0xC000;
+pub const FLAG_NO_ACK: u16 = 0x2000;
+
+pub const GROUP_NODE: u8 = 0x0;
+pub const GROUP_CH: u8 = 0x1;
+pub const GROUP_CFG: u8 = 0x2;
+
+pub const CTRL_NODE_DISCOVER_GET: u16 = 0x0001;
+pub const CTRL_NODE_INFO_GET: u16 = 0x0002;
+pub const CTRL_NODE_HEARTBEAT_SET: u16 = 0x1003;
+pub const CTRL_NODE_STATE_GET: u16 = 0x0004;
+pub const CTRL_NODE_STATE_SET: u16 = 0x1004;
+pub const CTRL_CFG_BLOCK_GET: u16 = 0x0203;
+pub const CTRL_CFG_BLOCK_SET: u16 = 0x1203;
+
+pub const STATUS_OK: u8 = 0x00;
+pub const ERR_BAD_FRAME: u8 = 0x01;
+pub const ERR_UNKNOWN_CH: u8 = 0x02;
+pub const ERR_UNSUPPORTED: u8 = 0x03;
+pub const ERR_INVALID_ARG: u8 = 0x04;
+pub const ERR_BUSY_STATE: u8 = 0x05;
+pub const ERR_HW_IO: u8 = 0x06;
+pub const ERR_VERIFY_FAIL: u8 = 0x08;
+
+pub const CAP_CFG_SETTING: u16 = 1 << 0;
+pub const CAP_CFG_ACTION: u16 = 1 << 1;
+pub const CAP_CFG_BLOCK: u16 = 1 << 2;
+
+pub const STATE_INIT: u8 = 0;
+pub const STATE_READY: u8 = 1;
+pub const STATE_RUN: u8 = 2;
+pub const STATE_SAFE_STOP: u8 = 3;
+pub const STATE_REBOOT: u8 = 0xFF;
+pub const REBOOT_MAGIC: [u8; 3] = *b"RST";
+
+pub const REASON_BOOT: u8 = 0;
+pub const REASON_HOST_CMD: u8 = 1;
+
+const PROTO_MAJOR: u8 = 1;
+const PROTO_MINOR: u8 = 0;
+const CH_STATE_ENABLED: u8 = 1;
+const BOARD_NAME: &[u8] = b"EthBridge-STM32H563";
+
+const fn parse_u16(s: &str) -> u16 {
+    let bytes = s.as_bytes();
+    let mut val = 0u16;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= b'0' && b <= b'9' {
+            val = val * 10 + (b - b'0') as u16;
+        }
+        i += 1;
+    }
+    val
+}
+
+const FW_MAJOR: u8 = parse_u16(env!("CARGO_PKG_VERSION_MAJOR")) as u8;
+const FW_MINOR: u8 = parse_u16(env!("CARGO_PKG_VERSION_MINOR")) as u8;
+const FW_PATCH: u16 = parse_u16(env!("CARGO_PKG_VERSION_PATCH"));
+
+/// 填充 8B 控制子头并按请求源 MAC 原路单播回发（`NoAck` 请求自动静默跳过）
+pub async fn send_reply(
+    resp_buf: &mut [u8; MAX_PAYLOAD_LEN],
+    dst_mac: MacAddr,
+    ch_id: u8,
+    req_ctrl: u16,
+    seq: u32,
+    status: u8,
+    body_len: usize,
+) {
+    if (req_ctrl & FLAG_NO_ACK) != 0 {
+        return;
+    }
+    let rsp_ctrl = if status == STATUS_OK {
+        req_ctrl | ROLE_ACK
+    } else {
+        req_ctrl | ROLE_NACK
+    };
+    resp_buf[0..2].copy_from_slice(&rsp_ctrl.to_le_bytes());
+    resp_buf[2] = status;
+    resp_buf[3] = 0;
+    resp_buf[4..8].copy_from_slice(&seq.to_le_bytes());
+
+    let total = CTRL_HDR_LEN + body_len;
+    let _ = send_raw(dst_mac, FrameKind::Config, ch_id, &resp_buf[..total]).await;
+}
+
+/// 编码 `NODE_DISCOVER (0x8001)` 应答 `Body`，返回写入字节数
+pub fn encode_node_discover(
+    node_state: u8,
+    mut cap_flags_of: impl FnMut(u8) -> u16,
+    out: &mut [u8],
+) -> usize {
+    out[0] = 0;
+    out[1] = node_state;
+    out[2..4].fill(0);
+
+    let mut pos = 4usize;
+    let mut count = 0u8;
+
+    for id in 0..MAX_CHANNELS {
+        let ch_id = id as u8;
+        let Some(desc) = channel_desc(ch_id) else {
+            continue;
+        };
+        let name = desc.name.as_bytes();
+        if name.is_empty() || name.len() > u8::MAX as usize {
+            continue;
+        }
+        let needed = 7 + name.len();
+        if pos + needed > out.len() {
+            break;
+        }
+
+        out[pos] = desc.ch_id;
+        out[pos + 1] = CH_STATE_ENABLED;
+        out[pos + 2..pos + 4].copy_from_slice(&desc.kind.ethertype().to_le_bytes());
+        out[pos + 4..pos + 6].copy_from_slice(&cap_flags_of(ch_id).to_le_bytes());
+        out[pos + 6] = name.len() as u8;
+        out[pos + 7..pos + needed].copy_from_slice(name);
+
+        pos += needed;
+        count += 1;
+    }
+
+    out[0] = count;
+    pos
+}
+
+/// 编码 `NODE_INFO (0x8002)` 应答 `Body`，返回写入字节数
+pub fn encode_node_info(chip_uid: &[u8], out: &mut [u8]) -> usize {
+    let name_len = BOARD_NAME.len();
+
+    out[0] = PROTO_MAJOR;
+    out[1] = PROTO_MINOR;
+    out[2] = FW_MAJOR;
+    out[3] = FW_MINOR;
+    out[4..6].copy_from_slice(&FW_PATCH.to_le_bytes());
+    out[6] = MAX_CHANNELS as u8;
+    out[7] = name_len as u8;
+    out[8..20].fill(0);
+    let uid_copy = chip_uid.len().min(12);
+    out[8..8 + uid_copy].copy_from_slice(&chip_uid[..uid_copy]);
+    out[20..24].fill(0); // git_hash (unknown -> 0)
+    out[24..24 + name_len].copy_from_slice(BOARD_NAME);
+
+    24 + name_len
+}

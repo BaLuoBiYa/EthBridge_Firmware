@@ -1,10 +1,10 @@
-//! 二层透传帧纯编解码与通道发现报文序列化（无状态、无异步或硬件依赖）
+//! 二层透传帧纯编解码（无状态、无异步或硬件依赖）
 //!
-//! ## 1. 实时数据帧与配置帧统一物理头（固定 20B，Payload 天然 4 字节对齐）
+//! ## 实时数据帧与配置帧统一物理头（固定 20B，Payload 天然 4 字节对齐）
 //! 通过不同的 `EtherType` 在链路层直接隔离不同优先级与用途的报文，方便上位机绑定独立接口/Socket 分类处理：
 //! - `0x88B5` ([`ETHERTYPE_HIGH_PRIO`]): 高优先级实时透传帧（如 EtherCAT）
 //! - `0x88B6` ([`ETHERTYPE_NORMAL`]): 普通外设透传帧（如 CAN、RS485/UART、I2S）
-//! - `0x88B7` ([`ETHERTYPE_CONFIG`]): 外设与系统配置帧（通道发现、波特率修改等）
+//! - `0x88B7` ([`ETHERTYPE_CONFIG`]): 控制、配置与异步事件帧（由 `task::ctrl` 解析分发）
 //!
 //! ```text
 //! +-------------------+-------------------+-------------------+
@@ -15,19 +15,6 @@
 //! | Reserved1 (2B=0)  | Payload (0..=1494B, 起始偏移 20B, LE) |
 //! +-------------------+---------------------------------------+
 //! ```
-//!
-//! ## 2. 上电通道发现协议（`EtherType = 0x88B7 (Config)`, `ChId = CH_SYSTEM(0xFF)`）
-//! - **Linux 请求**：`Payload` 为空或 `[CMD_DISCOVER (0x01)]`。
-//! - **MCU 自动响应**：
-//!   ```text
-//!   [0]    CMD_DISCOVER_RSP (0x81)
-//!   [1]    count: u8 (当前板卡已注册的外设通道数量 N)
-//!   随后紧跟 N 条记录：
-//!     ch_id:     u8         (动态分配的通道号 0..N-1)
-//!     ethertype: u16 (LE)   (该通道默认 EtherType: 0x88B5=HighPrio, 0x88B6=Normal)
-//!     name_len:  u8         (名称长度)
-//!     name:      [u8; len]  (UTF-8 字符串，格式 "<外设名>:<类型>"，如 "usart1:rs485")
-//!   ```
 
 use defmt::Format;
 
@@ -55,12 +42,8 @@ pub const MAX_ETH_FRAME_LEN: usize = 1514;
 /// 单帧最大业务载荷字节数 (`1514 - 20 = 1494`)
 pub const MAX_PAYLOAD_LEN: usize = MAX_ETH_FRAME_LEN - TOTAL_HDR_LEN;
 
-/// 系统保留通道号（用于外设通道表发现与板级全局配置）
+/// 系统保留通道号（用于节点控制与板级全局配置）
 pub const CH_SYSTEM: u8 = 0xFF;
-/// 系统配置命令：查询当前板卡已注册的外设通道映射表
-pub const CMD_DISCOVER: u8 = 0x01;
-/// 系统配置响应：返回外设通道映射表
-pub const CMD_DISCOVER_RSP: u8 = 0x81;
 
 /// 三类透传帧分类（在线路层直接映射为不同的 `EtherType`）
 #[repr(u16)]
@@ -127,14 +110,6 @@ pub const fn is_unicast_mac(mac: MacAddr) -> bool {
     non_zero && (mac[0] & 0x01) == 0
 }
 
-/// 判断是否为通道表发现请求帧
-#[inline]
-pub fn is_discovery_req(frame: &FrameView<'_>) -> bool {
-    frame.kind == FrameKind::Config
-        && frame.ch_id == CH_SYSTEM
-        && (frame.payload.is_empty() || frame.payload[0] == CMD_DISCOVER)
-}
-
 /// 从网卡 DMA 接收缓冲区解码发往本机的透传帧（按 `EtherType` 区分类型，按 `PayloadLen` 剥离硬件补零）
 pub fn decode<'a>(raw: &'a [u8], local_mac: MacAddr) -> Option<FrameView<'a>> {
     if raw.len() < TOTAL_HDR_LEN {
@@ -195,41 +170,4 @@ pub fn encode(
     buf[TOTAL_HDR_LEN..total_len].copy_from_slice(payload);
 
     Some(total_len)
-}
-
-/// 将已注册的外设通道表序列化为发现响应载荷，返回载荷字节长度
-pub fn encode_discovery_rsp(
-    out: &mut [u8],
-    channels: impl Iterator<Item = ChannelDesc>,
-) -> usize {
-    if out.len() < 2 {
-        return 0;
-    }
-    out[0] = CMD_DISCOVER_RSP;
-    out[1] = 0;
-
-    let mut pos = 2usize;
-    let mut count = 0u8;
-
-    for desc in channels {
-        let name_bytes = desc.name.as_bytes();
-        if name_bytes.is_empty() || name_bytes.len() > u8::MAX as usize {
-            continue;
-        }
-        let needed = 4 + name_bytes.len();
-        if pos + needed > out.len() || count == u8::MAX {
-            break;
-        }
-
-        out[pos] = desc.ch_id;
-        out[pos + 1..pos + 3].copy_from_slice(&desc.kind.ethertype().to_le_bytes());
-        out[pos + 3] = name_bytes.len() as u8;
-        out[pos + 4..pos + needed].copy_from_slice(name_bytes);
-
-        pos += needed;
-        count += 1;
-    }
-
-    out[1] = count;
-    pos
 }

@@ -14,15 +14,15 @@
 #![allow(dead_code)]
 
 pub mod frame;
+pub mod proto;
 pub mod runner;
 
 use defmt::info;
 
 #[allow(unused_imports)]
 pub use self::frame::{
-    BROADCAST_MAC, CH_SYSTEM, CMD_DISCOVER, CMD_DISCOVER_RSP, ChannelDesc, ETHERTYPE_CONFIG,
-    ETHERTYPE_HIGH_PRIO, ETHERTYPE_NORMAL, FrameKind, FrameView, MAX_PAYLOAD_LEN, MacAddr,
-    TOTAL_HDR_LEN,
+    BROADCAST_MAC, CH_SYSTEM, ChannelDesc, ETHERTYPE_CONFIG, ETHERTYPE_HIGH_PRIO,
+    ETHERTYPE_NORMAL, FrameKind, FrameView, MAX_PAYLOAD_LEN, MacAddr, TOTAL_HDR_LEN,
 };
 #[allow(unused_imports)]
 pub use self::runner::{ConfigReceiver, MAX_CHANNELS, Packet, RxReceiver, run};
