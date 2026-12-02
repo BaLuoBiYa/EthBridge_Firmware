@@ -1,0 +1,82 @@
+# EthBridge Firmware
+
+基于 **STM32H563RGT6**（Cortex-M33，双 Bank 1 MiB Flash）的工业以太网桥接固件与极简 `SWAP_BANK` A/B 安全启动加载器（Bootloader）。
+
+## 目录结构
+
+```text
+Firmware/
+├── .cargo/config.toml      # 默认编译目标 thumbv8m.main-none-eabihf 与 probe-rs runner
+├── Cargo.toml              # Cargo Workspace 根配置（default-members: bootloader, app）
+├── rust-toolchain.toml     # Rust 工具链配置（stable）
+├── boot-meta/              # no_std 共享库：Flash 分区布局、ImageHeader、Ping-Pong 元数据与回退状态机
+├── bootloader/             # 极简 A/B Bootloader（ECC NMI 容错、IWDG 试启动、SWAP_BANK 切换）
+├── app/                    # 主应用程序（package 名 Firmware：LAN9252 / ETH / FDCAN / RS485）
+├── tools/mkimage.py        # 固件打包脚本（生成 1 KiB 头 + 16B 对齐 App 镜像）
+└── docs/                   # 协议与设计文档
+```
+
+## Flash 分区布局（单 Bank 512 KiB 对称）
+
+| 区域 | 偏移范围 | 大小 | 扇区 | 说明 |
+| --- | --- | --- | --- | --- |
+| `Bootloader` | `0x0800_0000..0x0800_4000` | 16 KiB | Sector 0..=1 | 切换 `SWAP_BANK` 前自动镜像至对侧 Bank |
+| `Meta` | `0x0800_4000..0x0800_6000` | 8 KiB | Sector 2 | 双 Bank Ping-Pong 16B 元数据记录 |
+| `App` | `0x0800_6000..0x0808_0000` | 488 KiB | Sector 3..=63 | `1 KiB` 镜像头 + 向量表（`0x0800_6400`）与代码 |
+
+## 环境准备
+
+- Rust 工具链：按 `rust-toolchain.toml` 自动安装 `stable` 及 target `thumbv8m.main-none-eabihf`
+- 烧录调试：`probe-rs`（默认芯片参数 `STM32H563RGTx`）
+- 镜像打包：`python3` 与 `arm-none-eabi-objcopy`（或 `llvm-objcopy` / `rust-objcopy`）
+
+## 构建与编译参数
+
+### 1. 构建全工作区（Bootloader + App）
+
+```bash
+cargo build --release
+```
+
+### 2. 单独构建 Bootloader
+
+```bash
+# 极简生产版（关闭 RTT 日志，约 4 KiB）
+cargo build -p bootloader --release
+
+# 开启 defmt RTT 调试日志
+cargo build -p bootloader --features defmt
+```
+
+### 3. 单独构建主程序 (`Firmware`)
+
+```bash
+# 默认模式：链接在 0x0800_6400（最大 487 KiB），配合 Bootloader 运行
+cargo build -p Firmware --release
+
+# 独立模式：直接链接在 0x0800_0000（1024 KiB），脱离 Bootloader 裸机调试
+cargo build -p Firmware --release --features standalone
+```
+
+`app`（`Firmware`）支持的功能与测试 feature：
+- `standalone`：独立运行于 `0x0800_0000`（不经过 Bootloader）
+- `net-bench` / `rs485-test` / `can-test` / `lan9252-test`：外设专项测试模式
+
+### 4. 运行主机端单元测试
+
+```bash
+cargo test -p boot-meta --target $(rustc -vV | awk '/host:/ {print $2}')
+```
+
+## 打包与烧录
+
+```bash
+# 1. 生成带 ImageHeader 与 CRC32 的统一 App 镜像（用于 OTA 或烧录至 0x0800_6000）
+python3 tools/mkimage.py target/thumbv8m.main-none-eabihf/release/Firmware firmware.img
+
+# 2. 烧录并运行 Bootloader 或独立 App（通过 .cargo/config.toml 中的 probe-rs runner）
+cargo run -p bootloader --release
+cargo run -p Firmware --release --features standalone
+```
+
+> 日志级别通过 `.cargo/config.toml` 中的 `DEFMT_LOG=info` 控制，可通过环境变量临时覆盖（如 `DEFMT_LOG=debug`）。
