@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["boot-meta", "app"]
-default-members = ["app"]
+members = ["boot-meta", "bootloader", "app"]
+default-members = ["bootloader", "app"]
 
 [workspace.dependencies]
 boot-meta = { path = "boot-meta" }

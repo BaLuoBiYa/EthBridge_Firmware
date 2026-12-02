@@ -1,0 +1,22 @@
+[package]
+name = "bootloader"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "bootloader"
+test = false
+bench = false
+
+[features]
+default = []
+defmt = ["dep:defmt", "dep:defmt-rtt", "dep:panic-probe"]
+
+[dependencies]
+boot-meta.workspace = true
+cortex-m.workspace = true
+cortex-m-rt.workspace = true
+stm32-metapac.workspace = true
+defmt = { workspace = true, optional = true }
+defmt-rtt = { workspace = true, optional = true }
+panic-probe = { workspace = true, optional = true }
