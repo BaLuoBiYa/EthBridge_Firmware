@@ -32,9 +32,11 @@ async fn main(spawner: Spawner) {
     task::led::set_brightness(10);
     task::led::set_color(Rgb::BLUE);
 
-    // 启动二层以太网透传收发任务与链路监控
+    // 启动二层以太网透传收发、控制面路由与 OTA 升级任务
     spawner.spawn(task::net::net_task(board.eth).unwrap());
     spawner.spawn(task::net::net_status_task().unwrap());
+    spawner.spawn(task::ctrl::ctrl_task().unwrap());
+    spawner.spawn(task::update::update_task().unwrap());
 
     // 关闭 PC 电源
     let mut en_pc = board.en_pc;

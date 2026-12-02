@@ -2,8 +2,7 @@
 
 use defmt::info;
 
-use crate::board::EthDevice;
-use crate::net;
+use crate::{board::EthDevice, net};
 
 #[embassy_executor::task]
 pub async fn net_task(eth: EthDevice) -> ! {
