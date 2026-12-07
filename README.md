@@ -11,10 +11,23 @@ Firmware/
 ├── rust-toolchain.toml     # Rust 工具链配置（stable）
 ├── boot-meta/              # no_std 共享库：Flash 分区布局、ImageHeader、Ping-Pong 元数据与回退状态机
 ├── bootloader/             # 极简 A/B Bootloader（ECC NMI 容错、IWDG 试启动、SWAP_BANK 切换）
-├── app/                    # 主应用程序（package 名 Firmware：LAN9252 / ETH / FDCAN / RS485）
+├── app/                    # 主应用程序（package 名 Firmware：ETH / RS485 / FDCAN / OTA）
 ├── tools/mkimage.py        # 固件打包脚本（生成 1 KiB 头 + 16B 对齐 App 镜像）
-└── docs/                   # 协议与设计文档
+└── docs/                   # 协议规范、上位机配置模板与硬件调试笔记
+    ├── protocol.md         # 二层以太网协议规范（0x88B5 / 0x88B6 / 0x88B7）
+    ├── ethbridge.json      # 上位机统一配置模板（RS-485 + CAN/FDCAN）
+    └── lan9252_bringup_notes.md
 ```
+
+## 外设与功能状态
+
+| 模块 / 外设 | 通道标识 | 状态 | 说明 |
+| --- | --- | :---: | --- |
+| 二层以太网与控制面 | `0x88B6` / `0x88B7` | **已实现** | 节点发现、心跳、状态切换、`CH_STATE`、A/B OTA 升级 |
+| RS-485（4 路） | `usart1/6`, `uart4/5:rs485` | **已实现** | `CFG_SETTING` 运行期热重配 + `0x88B6` 原始字节透传 |
+| CAN / FDCAN（2 路） | `fdcan1/2:can` | **已实现** | 兼容 CAN 2.0A/2.0B 与 CAN FD、`CFG_SETTING` / `bus_recover` + `0x88B6` 透传 |
+| EtherCAT（LAN9252） | `lan9252:ecat` | **未实现** | 暂未接入数据面与控制面转发（仅含底层驱动与 `lan9252-test` 自检） |
+| I2S 音频 | `i2s2:audio` | **未实现** | 暂未接入数据面与控制面转发 |
 
 ## Flash 分区布局（单 Bank 512 KiB 对称）
 

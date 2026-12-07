@@ -65,8 +65,29 @@
 
 ## 3. 数据面封装规范（`0x88B5` & `0x88B6`）
 
-* 各外设在节点启动时以 `"<实例名>:<类型>"` 格式（如 `"lan9252:ecat"`、`"fdcan1:can"`、`"usart1:rs485"`、`"i2s2:audio"`）动态注册并分配递增 `ChId`（`0 .. N-1`）。
-* 数据面帧在 `20B` 外层头之后无额外通用子头，`Payload[0..PayloadLen]` 即为目标通道的原始业务载荷。
+* 各外设在节点启动时以 `"<实例名>:<类型>"` 格式（如 `"usart1:rs485"`、`"fdcan1:can"`、`"lan9252:ecat"`、`"i2s2:audio"`）动态注册并分配递增 `ChId`（`0 .. N-1`）。
+* 数据面帧在 `20B` 外层头之后无额外通用子头，`Payload[0..PayloadLen]` 即为目标通道的业务载荷。
+
+### 3.1 板载外设通道与实现状态
+
+| 通道名 | 平面 (`EtherType`) | 数据面 `Payload` 格式 | 当前状态 |
+| :--- | :---: | :--- | :---: |
+| `usart1:rs485` / `usart6:rs485`<br>`uart4:rs485` / `uart5:rs485` | `0x88B6` (`Normal`) | 串口原始字节流（无额外子头，`1 ..= 1494B`） | **已实现** |
+| `fdcan1:can` / `fdcan2:can` | `0x88B6` (`Normal`) | `8B` 定长 CAN 帧头 + 原始数据字节（见 3.2 节） | **已实现** |
+| `lan9252:ecat` | `0x88B5` (`HighPrio`) | EtherCAT 过程数据（PDO） | **未实现** |
+| `i2s2:audio` | `0x88B6` (`Normal`) | PCM 音频流 | **未实现** |
+
+### 3.2 CAN / FDCAN 数据面载荷格式（`0x88B6`）
+
+单个 CAN / FDCAN 帧在 `Payload` 中采用 **8 字节固定头（小端序，4 字节对齐）+ 原始数据字节** 封装，同时兼容经典 CAN 2.0A/2.0B（含 29-bit 扩展帧、RTR 远程帧）与 CAN FD（含 BRS）：
+
+| `Payload` 偏移 | 长度 | 字段名 | 定义 |
+| :---: | :---: | :--- | :--- |
+| `+0..+4` | 4B | `id` | 小端 `u32`：11-bit 标准 ID（`0..=0x7FF`）或 29-bit 扩展 ID（`0..=0x1FFF_FFFF`） |
+| `+4` | 1B | `flags` | 位掩码：`Bit0 = EXT`（扩展帧）、`Bit1 = RTR`（远程帧，仅经典 CAN）、`Bit2 = FD`（CAN FD）、`Bit3 = BRS`（数据段加速） |
+| `+5` | 1B | `len` | 有效数据字节数（经典 CAN `0..=8`，CAN FD `0..=64`） |
+| `+6..+8` | 2B | `reserved` | 保留，发送置 `0x0000`，接收忽略 |
+| `+8..+8+len` | `len` B | `data` | 原始 CAN 数据字节（RTR 帧下行可省略数据段） |
 
 ---
 
@@ -347,12 +368,13 @@
 
 ### 4.9 外设能力映射规范
 
-| 外设类别 | 通道名格式示例 | `CFG_SETTING` (JSON) | `CFG_ACTION` (JSON) | `CFG_BLOCK` (Binary) | `EVT_*` |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **串行与现场总线** | `usart1:rs485`<br>`fdcan1:can` | 波特率、FD 参数、断帧超时、`turnaround_us`、滤波表 | Bus-Off 恢复、自检 | — | `EVT_CH_ALERT` |
-| **地址映射从片** | `lan9252:ecat`<br>`fpga0:bus` | PDO 映射、同步模式、中断掩码、目标状态 | 硬复位、EEPROM 重载 | 寄存器/PRAM 读写、EEPROM 烧录 | `EVT_CH_ALERT` |
-| **连续流输入/输出** | `i2s2:audio`<br>`adc1:daq` | 采样率、位宽、增益/音量、功放使能策略 | 静音打断、零偏校准 | — | `EVT_CH_WATERMARK` |
-| **板级全局控制** | `ChId = 0xFF` | `WS2812` 灯效、`EN_PC` 电源策略 | 电源复位、交换机复位 | MCU Flash OTA 分片读写 | `EVT_NODE_BOOT`<br>`EVT_NODE_STATE` |
+| 外设类别 | 通道名 | 当前状态 | `CFG_SETTING` (JSON) | `CFG_ACTION` (JSON) | `CFG_BLOCK` (Binary) | `EVT_*` |
+| :--- | :--- | :---: | :--- | :--- | :--- | :--- |
+| **RS-485 串口** | `usart1:rs485` / `usart6:rs485`<br>`uart4:rs485` / `uart5:rs485` | **已实现** | 波特率、帧格式、断帧超时、`turnaround_us`、`max_frame_len` | — | — | `EVT_CH_ALERT`（未实现） |
+| **CAN / FDCAN** | `fdcan1:can` / `fdcan2:can` | **已实现** | 仲裁/数据波特率、FD/BRS/TDC、只听/重传、滤波表 | `bus_recover` | — | `EVT_CH_ALERT`（未实现） |
+| **EtherCAT 从片** | `lan9252:ecat` | **未实现** | PDO 映射、同步模式、中断掩码、目标状态 | 硬复位、EEPROM 重载 | 寄存器/PRAM 读写、EEPROM 烧录 | `EVT_CH_ALERT` |
+| **I2S 音频流** | `i2s2:audio` | **未实现** | 采样率、位宽、增益/音量、功放使能策略 | 静音打断、零偏校准 | — | `EVT_CH_WATERMARK` |
+| **板级全局控制** | `ChId = 0xFF` | **部分实现** | `WS2812` 灯效、`EN_PC` 电源策略（未实现） | 电源复位、交换机复位（未实现） | MCU Flash OTA 分片读写（**已实现**） | `EVT_NODE_BOOT`<br>`EVT_NODE_STATE`（未实现） |
 
 > **JSON 配置修改约定**：`CFG_SETTING` 文本不带末尾 `\0`；上位机修改参数时，先通过 `0x0201` 读取当前 JSON，修改对应键值后通过 `0x1201` 写回（或按外设定义仅下发增量键值）。
 
@@ -388,7 +410,7 @@
 | `tdc` | `bool` | `true` / `false` | `true` | 是否启用发送延迟补偿（TDC，高速 FD 数据段建议开启） |
 | `listen_only` | `bool` | `true` / `false` | `false` | 只听模式（仅监听总线，不发送 ACK） |
 | `auto_retransmit` | `bool` | `true` / `false` | `true` | 发送失败自动重传 |
-| `filters` | `array` | `[{"ext":bool,"id":u32,"mask":u32}, ...]` | `[]` | 硬件接收滤波表（空数组表示接收全部帧；`ext=false` 为 11-bit 标准 ID，`true` 为 29-bit 扩展 ID；`mask` 对应位为 `1` 须匹配） |
+| `filters` | `array` | `[{"ext":bool,"id":u32,"mask":u32}, ...]` | `[]` | 硬件接收滤波表（空数组接收全部帧；最多 16 条，受硬件槽位限制：标准 ID ≤ 28 条、扩展 ID ≤ 8 条；`mask` 对应位为 `1` 须匹配） |
 
 * `0x1201` 下发示例（无末尾 `\0`，支持增量下发）：
   ```json
@@ -403,7 +425,6 @@
 ## 5. 上位机标准交互时序
 
 1. **绑定平面套接字**：分别按 `EtherType` 绑定 `0x88B7`（控制面）、`0x88B5`（高优实时面）与 `0x88B6`（普通数据面）原始套接字。
-2. **通道发现**：向 `0x88B7`（`ChId = 0xFF`）广播或单播发送 `NODE_DISCOVER (0x0001)`，解析 `0x8001` 应答建立本地 `"name:class" -> (ch_id, ethertype)` 路由表。
-   * *注：当前固件过渡实现（`v0`）暂使用无子头的单字节请求 `Payload = [0x01]`，返回 `[0x81, count, (ch_id: u8, ethertype: u16 LE, name_len: u8, name)...]`，待控制层代码合入后切换至 `0x0001`。*
-3. **初始化与启动**：按需发送 `NODE_WATCHDOG (0x1005)` 与各通道 `CFG_SETTING (0x1201)` 配置参数，再发送 `NODE_STATE (0x1004)` 切入 `RUN`。
+2. **通道发现**：向 `0x88B7`（`ChId = 0xFF`）广播或单播发送 `NODE_DISCOVER (0x0001)`，解析 `0x8001` 应答建立本地 `"name:type" -> (ch_id, ethertype)` 路由表。
+3. **初始化与启动**：按需发送各通道 `CFG_SETTING (0x1201)` 配置参数与 `CH_STATE (0x1101)` 控制通道开关，再发送 `NODE_STATE (0x1004)` 切入 `RUN`。
 4. **运行期收发**：在 `0x88B5 / 0x88B6` 平面按 `20B` 外层头收发通道透传数据；在 `0x88B7` 平面周期发送 `NODE_HEARTBEAT (0x1003)` 保活并接收异步 `EVT_*` 事件。
