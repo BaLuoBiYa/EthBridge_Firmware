@@ -71,9 +71,9 @@ macro_rules! spawn_tests {
                     #[cfg(feature = "rs485-test")]
                     $board.uart5,
                     #[cfg(feature = "can-test")]
-                    $board.fdcan1,
+                    $board.fdcan1.into_configurator(),
                     #[cfg(feature = "can-test")]
-                    $board.fdcan2,
+                    $board.fdcan2.into_configurator(),
                     #[cfg(feature = "lan9252-test")]
                     $board.octospi1,
                     #[cfg(feature = "lan9252-test")]

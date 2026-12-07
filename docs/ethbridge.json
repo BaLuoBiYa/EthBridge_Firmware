@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0",
+  "interface": "eth0",
+  "nodes": [
+    {
+      "alias": "主控网关",
+      "node_mac": "02:xx:xx:xx:xx:xx",
+      "watchdog": {
+        "timeout_ms": 1000,
+        "on_timeout": "safe_stop",
+        "on_link_down": "immediate"
+      },
+      "rs485": [
+        {
+          "channel": "usart1:rs485",
+          "device_path": "/dev/ttyEB0",
+          "alias": "示例RS485节点",
+          "enabled": true,
+          "setting": {
+            "baud_rate": 9600,
+            "data_bits": 8,
+            "parity": "even",
+            "stop_bits": 1,
+            "idle_timeout_us": 20000,
+            "turnaround_us": 200,
+            "max_frame_len": 1024
+          }
+        }
+      ],
+      "can": [
+        {
+          "channel": "fdcan1:can",
+          "can_ifname": "vcan0",
+          "alias": "示例CAN通道",
+          "enabled": true,
+          "setting": {
+            "bitrate": 1000000,
+            "fd": true,
+            "brs": true,
+            "data_bitrate": 5000000,
+            "tdc": true,
+            "listen_only": false,
+            "auto_retransmit": true,
+            "filters": []
+          }
+        }
+      ]
+    }
+  ]
+}

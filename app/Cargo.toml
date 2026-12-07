@@ -29,4 +29,5 @@ embassy-net-driver = "0.2.0"
 embassy-stm32 = { version = "0.6.0", features = ["stm32h563rg", "time", "time-driver-any", "exti", "defmt", "unstable-pac"] }
 embassy-sync = "0.8.0"
 embassy-time = { version = "0.5.1", features = ["defmt", "defmt-timestamp-uptime", "tick-hz-32_768"] }
+embedded-can = "0.4.1"
 panic-probe.workspace = true

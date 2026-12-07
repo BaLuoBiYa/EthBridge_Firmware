@@ -38,6 +38,12 @@ async fn main(spawner: Spawner) {
     spawner.spawn(task::ctrl::ctrl_task().unwrap());
     spawner.spawn(task::update::update_task().unwrap());
 
+    // 启动 RS-485 与 CAN/FDCAN 外设配置与透传任务（未启用对应硬件自检 feature 时默认启用）
+    #[cfg(not(feature = "rs485-test"))]
+    task::rs485::spawn_all(spawner, board.usart1, board.usart6, board.uart4, board.uart5);
+    #[cfg(not(feature = "can-test"))]
+    task::can::spawn_all(spawner, board.fdcan1, board.fdcan2);
+
     // 关闭 PC 电源
     let mut en_pc = board.en_pc;
     en_pc.set_low();

@@ -356,6 +356,48 @@
 
 > **JSON 配置修改约定**：`CFG_SETTING` 文本不带末尾 `\0`；上位机修改参数时，先通过 `0x0201` 读取当前 JSON，修改对应键值后通过 `0x1201` 写回（或按外设定义仅下发增量键值）。
 
+#### RS-485 通道 `CFG_SETTING`（`*:rs485`）字典规范
+
+单个 RS-485 通道（如 `usart1:rs485`、`usart6:rs485`、`uart4:rs485`、`uart5:rs485`）在 `0x0201 / 0x1201` 中使用**扁平 UTF-8 JSON 对象**，所有枚举值采用小写 `snake_case`：
+
+| 字段名 | 类型 | 取值范围 / 枚举 | 默认值 | 说明 |
+| :--- | :---: | :--- | :---: | :--- |
+| `baud_rate` | `u32` | 硬件支持波特率（如 `1200 ..= 20000000`） | `115200` | 串口波特率（bps） |
+| `data_bits` | `u8` | `7` / `8` | `8` | 数据位宽 |
+| `parity` | `string` | `"none"` / `"even"` / `"odd"` | `"none"` | 校验位（全小写） |
+| `stop_bits` | `u8` | `1` / `2` | `1` | 停止位数 |
+| `idle_timeout_us` | `u32` | `0 ..= 1000000`（`0` = 仅按硬件 IDLE 断帧） | `20000` | 接收断帧空闲超时（μs） |
+| `turnaround_us` | `u32` | `0 ..= 100000` | `200` | 半双工收发切换保护间隔（μs） |
+| `max_frame_len` | `u16` | `1 ..= 1494` | `1024` | 单次透传分帧上限字节数（受外层 `Payload` `1494B` 限制） |
+
+* `0x1201` 下发示例（无末尾 `\0`，支持仅下发需修改的增量键）：
+  ```json
+  {"baud_rate":9600,"data_bits":8,"parity":"even","stop_bits":1,"idle_timeout_us":20000,"turnaround_us":200,"max_frame_len":1024}
+  ```
+
+#### CAN / FDCAN 通道 `CFG_SETTING`（`*:can`）字典规范
+
+单个 CAN 通道（如 `fdcan1:can`、`fdcan2:can`）在 `0x0201 / 0x1201` 中使用扁平 UTF-8 JSON 对象（`filters` 为滤波规则数组）：
+
+| 字段名 | 类型 | 取值范围 / 枚举 | 默认值 | 说明 |
+| :--- | :---: | :--- | :---: | :--- |
+| `bitrate` | `u32` | `10000 ..= 1000000` | `1000000` | 仲裁段波特率（bps） |
+| `fd` | `bool` | `true` / `false` | `false` | 是否启用 CAN FD 模式 |
+| `brs` | `bool` | `true` / `false` | `false` | 是否启用数据段速率切换（仅 `fd=true` 生效） |
+| `data_bitrate` | `u32` | `500000 ..= 8000000` | `5000000` | CAN FD 数据段波特率（bps，仅 `fd=true && brs=true` 生效） |
+| `tdc` | `bool` | `true` / `false` | `true` | 是否启用发送延迟补偿（TDC，高速 FD 数据段建议开启） |
+| `listen_only` | `bool` | `true` / `false` | `false` | 只听模式（仅监听总线，不发送 ACK） |
+| `auto_retransmit` | `bool` | `true` / `false` | `true` | 发送失败自动重传 |
+| `filters` | `array` | `[{"ext":bool,"id":u32,"mask":u32}, ...]` | `[]` | 硬件接收滤波表（空数组表示接收全部帧；`ext=false` 为 11-bit 标准 ID，`true` 为 29-bit 扩展 ID；`mask` 对应位为 `1` 须匹配） |
+
+* `0x1201` 下发示例（无末尾 `\0`，支持增量下发）：
+  ```json
+  {"bitrate":1000000,"fd":true,"brs":true,"data_bitrate":5000000,"tdc":true,"listen_only":false,"auto_retransmit":true,"filters":[]}
+  ```
+* `CFG_ACTION (0x1202)` 支持 `{"cmd":"bus_recover"}` 触发 Bus-Off 恢复。
+
+> **上位机统一配置文件**：上位机侧可将节点级参数（网卡、`node_mac`、`watchdog`）与各外设通道映射集中管理在同一份配置文件中（见 `docs/ethbridge.json`），启动完成 `NODE_DISCOVER` 后，按通道名将各条目的 `setting` 对象直接序列化并通过 `0x1201` 下发至对应 `ChId`。
+
 ---
 
 ## 5. 上位机标准交互时序

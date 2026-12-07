@@ -19,6 +19,11 @@ pub const CTRL_NODE_INFO_GET: u16 = 0x0002;
 pub const CTRL_NODE_HEARTBEAT_SET: u16 = 0x1003;
 pub const CTRL_NODE_STATE_GET: u16 = 0x0004;
 pub const CTRL_NODE_STATE_SET: u16 = 0x1004;
+pub const CTRL_CH_STATE_GET: u16 = 0x0101;
+pub const CTRL_CH_STATE_SET: u16 = 0x1101;
+pub const CTRL_CFG_SETTING_GET: u16 = 0x0201;
+pub const CTRL_CFG_SETTING_SET: u16 = 0x1201;
+pub const CTRL_CFG_ACTION_SET: u16 = 0x1202;
 pub const CTRL_CFG_BLOCK_GET: u16 = 0x0203;
 pub const CTRL_CFG_BLOCK_SET: u16 = 0x1203;
 
@@ -45,9 +50,12 @@ pub const REBOOT_MAGIC: [u8; 3] = *b"RST";
 pub const REASON_BOOT: u8 = 0;
 pub const REASON_HOST_CMD: u8 = 1;
 
+pub const CH_STATE_DISABLED: u8 = 0;
+pub const CH_STATE_ENABLED: u8 = 1;
+pub const CH_STATE_LOOPBACK: u8 = 2;
+
 const PROTO_MAJOR: u8 = 1;
 const PROTO_MINOR: u8 = 0;
-const CH_STATE_ENABLED: u8 = 1;
 const BOARD_NAME: &[u8] = b"EthBridge-STM32H563";
 
 const fn parse_u16(s: &str) -> u16 {
@@ -70,7 +78,7 @@ const FW_PATCH: u16 = parse_u16(env!("CARGO_PKG_VERSION_PATCH"));
 
 /// 填充 8B 控制子头并按请求源 MAC 原路单播回发（`NoAck` 请求自动静默跳过）
 pub async fn send_reply(
-    resp_buf: &mut [u8; MAX_PAYLOAD_LEN],
+    resp_buf: &mut [u8],
     dst_mac: MacAddr,
     ch_id: u8,
     req_ctrl: u16,
@@ -79,6 +87,10 @@ pub async fn send_reply(
     body_len: usize,
 ) {
     if (req_ctrl & FLAG_NO_ACK) != 0 {
+        return;
+    }
+    let total = CTRL_HDR_LEN + body_len;
+    if total > resp_buf.len().min(MAX_PAYLOAD_LEN) {
         return;
     }
     let rsp_ctrl = if status == STATUS_OK {
@@ -91,13 +103,13 @@ pub async fn send_reply(
     resp_buf[3] = 0;
     resp_buf[4..8].copy_from_slice(&seq.to_le_bytes());
 
-    let total = CTRL_HDR_LEN + body_len;
     let _ = send_raw(dst_mac, FrameKind::Config, ch_id, &resp_buf[..total]).await;
 }
 
 /// 编码 `NODE_DISCOVER (0x8001)` 应答 `Body`，返回写入字节数
 pub fn encode_node_discover(
     node_state: u8,
+    mut ch_state_of: impl FnMut(u8) -> u8,
     mut cap_flags_of: impl FnMut(u8) -> u16,
     out: &mut [u8],
 ) -> usize {
@@ -123,7 +135,7 @@ pub fn encode_node_discover(
         }
 
         out[pos] = desc.ch_id;
-        out[pos + 1] = CH_STATE_ENABLED;
+        out[pos + 1] = ch_state_of(ch_id);
         out[pos + 2..pos + 4].copy_from_slice(&desc.kind.ethertype().to_le_bytes());
         out[pos + 4..pos + 6].copy_from_slice(&cap_flags_of(ch_id).to_le_bytes());
         out[pos + 6] = name.len() as u8;

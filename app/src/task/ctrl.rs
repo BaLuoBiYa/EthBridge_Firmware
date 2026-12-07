@@ -78,6 +78,48 @@ impl NodeState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ChannelState {
+    curr: u8,
+    prev: u8,
+}
+
+impl ChannelState {
+    const fn new() -> Self {
+        Self {
+            curr: CH_STATE_ENABLED,
+            prev: CH_STATE_DISABLED,
+        }
+    }
+}
+
+static CH_STATES: Mutex<CriticalSectionRawMutex, RefCell<[ChannelState; MAX_CHANNELS]>> =
+    Mutex::new(RefCell::new([ChannelState::new(); MAX_CHANNELS]));
+
+/// 查询指定通道当前转发状态 (`CH_STATE_DISABLED / ENABLED / LOOPBACK`)
+pub fn channel_state(ch_id: u8) -> u8 {
+    let idx = usize::from(ch_id);
+    if idx >= MAX_CHANNELS {
+        return CH_STATE_DISABLED;
+    }
+    CH_STATES.lock(|cell| cell.borrow()[idx].curr)
+}
+
+/// 更新指定通道转发状态，返回 `(curr, prev)`
+fn set_channel_state(ch_id: u8, target: u8) -> Option<(u8, u8)> {
+    let idx = usize::from(ch_id);
+    if idx >= MAX_CHANNELS || target > CH_STATE_LOOPBACK {
+        return None;
+    }
+    Some(CH_STATES.lock(|cell| {
+        let mut states = cell.borrow_mut();
+        let s = &mut states[idx];
+        s.prev = s.curr;
+        s.curr = target;
+        (s.curr, s.prev)
+    }))
+}
+
 static NODE_STATE: Mutex<CriticalSectionRawMutex, RefCell<NodeState>> =
     Mutex::new(RefCell::new(NodeState::new()));
 
@@ -122,6 +164,7 @@ async fn handle_node_req(
             }
             let n = encode_node_discover(
                 current_state(),
+                channel_state,
                 |ch_id| {
                     CFG_HANDLERS
                         .lock(|cell| cell.borrow()[usize::from(ch_id)].map_or(0, |s| s.cap_flags))
@@ -215,12 +258,41 @@ async fn dispatch_packet(resp_buf: &mut [u8; MAX_PAYLOAD_LEN], pkt: Packet) {
             handle_node_req(resp_buf, src_mac, ctrl_word, seq, &payload[CTRL_HDR_LEN..]).await;
         }
         GROUP_CH => {
-            let status = if net::channel_desc(ch_id).is_some() {
-                ERR_UNSUPPORTED
-            } else {
-                ERR_UNKNOWN_CH
-            };
-            send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, status, 0).await;
+            if net::channel_desc(ch_id).is_none() {
+                send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_UNKNOWN_CH, 0).await;
+                return;
+            }
+            let body = &payload[CTRL_HDR_LEN..];
+            let body_out = &mut resp_buf[CTRL_HDR_LEN..];
+            match ctrl_word & !FLAG_NO_ACK {
+                CTRL_CH_STATE_GET => {
+                    if !body.is_empty() {
+                        send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_BAD_FRAME, 0)
+                            .await;
+                        return;
+                    }
+                    let st = CH_STATES.lock(|cell| cell.borrow()[usize::from(ch_id)]);
+                    body_out[0..4].copy_from_slice(&[st.curr, st.prev, 0, 0]);
+                    send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, STATUS_OK, 4).await;
+                }
+                CTRL_CH_STATE_SET => {
+                    if body.len() != 4 {
+                        send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_BAD_FRAME, 0)
+                            .await;
+                        return;
+                    }
+                    let Some((curr, prev)) = set_channel_state(ch_id, body[0]) else {
+                        send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_INVALID_ARG, 0)
+                            .await;
+                        return;
+                    };
+                    body_out[0..4].copy_from_slice(&[curr, prev, 0, 0]);
+                    send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, STATUS_OK, 4).await;
+                }
+                _ => {
+                    send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_UNSUPPORTED, 0).await;
+                }
+            }
         }
         GROUP_CFG => {
             if ch_id == CH_SYSTEM {

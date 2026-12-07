@@ -49,6 +49,48 @@ pub fn unique_mac_addr() -> [u8; 6] {
 pub type EthDevice =
     Ethernet<'static, peripherals::ETH, GenericPhy<Sma<'static, peripherals::ETH_SMA>>>;
 
+/// FDCAN 硬件资源句柄（支持运行期按需重建 `CanConfigurator` 完成热重配与 Bus-Off 恢复）
+pub struct CanHw<
+    T: embassy_stm32::PeripheralType + 'static,
+    RX: embassy_stm32::PeripheralType + 'static,
+    TX: embassy_stm32::PeripheralType + 'static,
+> {
+    pub peri: Peri<'static, T>,
+    pub rx: Peri<'static, RX>,
+    pub tx: Peri<'static, TX>,
+}
+
+impl<
+    T: embassy_stm32::PeripheralType + 'static,
+    RX: embassy_stm32::PeripheralType + 'static,
+    TX: embassy_stm32::PeripheralType + 'static,
+> CanHw<T, RX, TX>
+where
+    T: can::Instance,
+    RX: can::RxPin<T>,
+    TX: can::TxPin<T>,
+    Irqs: interrupt::typelevel::Binding<T::IT0Interrupt, can::IT0InterruptHandler<T>>
+        + interrupt::typelevel::Binding<T::IT1Interrupt, can::IT1InterruptHandler<T>>,
+{
+    #[allow(dead_code)]
+    pub fn make_configurator(&mut self) -> CanConfigurator<'_> {
+        CanConfigurator::new(
+            self.peri.reborrow(),
+            self.rx.reborrow(),
+            self.tx.reborrow(),
+            Irqs,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn into_configurator(self) -> CanConfigurator<'static> {
+        CanConfigurator::new(self.peri, self.rx, self.tx, Irqs)
+    }
+}
+
+pub type Fdcan1Hw = CanHw<peripherals::FDCAN1, peripherals::PB8, peripherals::PB7>;
+pub type Fdcan2Hw = CanHw<peripherals::FDCAN2, peripherals::PB5, peripherals::PB6>;
+
 // 绑定中断 (包含 EXTI、ETH、FDCAN、USART/UART 及各 GPDMA 通道)
 bind_interrupts!(pub struct Irqs {
     EXTI13 => exti::InterruptHandler<interrupt::typelevel::EXTI13>;
@@ -87,8 +129,8 @@ pub struct Board {
 
     // 通信与外设驱动 (均已启用异步 DMA / 中断驱动)
     pub eth: EthDevice,
-    pub fdcan1: CanConfigurator<'static>,
-    pub fdcan2: CanConfigurator<'static>,
+    pub fdcan1: Fdcan1Hw,
+    pub fdcan2: Fdcan2Hw,
     pub usart1: Uart<'static, Async>,
     pub usart6: Uart<'static, Async>,
     pub uart4: Uart<'static, Async>,
@@ -123,11 +165,17 @@ pub fn init() -> Board {
     let eth_queue = singleton!(: PacketQueue<8, 8> = PacketQueue::new()).unwrap();
     let i2s_buf = singleton!(: [u16; 256] = [0u16; 256]).unwrap();
 
-    let mut fdcan1 = CanConfigurator::new(p.FDCAN1, p.PB8, p.PB7, Irqs);
-    fdcan1.set_bitrate(520_833);
+    let fdcan1 = Fdcan1Hw {
+        peri: p.FDCAN1,
+        rx: p.PB8,
+        tx: p.PB7,
+    };
 
-    let mut fdcan2 = CanConfigurator::new(p.FDCAN2, p.PB5, p.PB6, Irqs);
-    fdcan2.set_bitrate(520_833);
+    let fdcan2 = Fdcan2Hw {
+        peri: p.FDCAN2,
+        rx: p.PB5,
+        tx: p.PB6,
+    };
 
     let mut i2s2_config = i2s::Config::default();
     i2s2_config.frequency = Hertz(8_000);

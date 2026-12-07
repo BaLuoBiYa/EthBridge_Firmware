@@ -14,6 +14,7 @@
 #![allow(dead_code)]
 
 pub mod frame;
+pub mod json;
 pub mod proto;
 pub mod runner;
 
