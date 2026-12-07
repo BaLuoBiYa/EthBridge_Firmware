@@ -211,3 +211,46 @@ impl fmt::Write for JsonWriter<'_> {
         Ok(())
     }
 }
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 将偶数长度十六进制字符串解码至定长缓冲区，返回写入字节数
+pub fn decode_hex(hex: &str, out: &mut [u8]) -> Result<usize, ()> {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(());
+    }
+    let len = bytes.len() / 2;
+    if len > out.len() {
+        return Err(());
+    }
+    let mut i = 0;
+    while i < len {
+        let hi = hex_nibble(bytes[i * 2]).ok_or(())?;
+        let lo = hex_nibble(bytes[i * 2 + 1]).ok_or(())?;
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    Ok(len)
+}
+
+/// 将字节切片以小写十六进制写入 `JsonWriter`（不含引号）
+pub fn write_hex_bytes(w: &mut JsonWriter<'_>, data: &[u8]) -> fmt::Result {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut pair = [0u8; 2];
+    for &b in data {
+        pair[0] = HEX[usize::from(b >> 4)];
+        pair[1] = HEX[usize::from(b & 0x0F)];
+        let s = core::str::from_utf8(&pair).map_err(|_| fmt::Error)?;
+        fmt::Write::write_str(w, s)?;
+    }
+    Ok(())
+}

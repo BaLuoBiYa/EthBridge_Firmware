@@ -12,7 +12,7 @@
 use core::fmt::Write;
 
 use defmt::{info, warn};
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either4, select4};
 use embassy_stm32::{
     can::{
         Can, CanConfigurator, OperatingMode,
@@ -30,7 +30,7 @@ use embassy_stm32::{
 use crate::board::{Fdcan1Hw, Fdcan2Hw};
 use crate::net::{
     self, FrameKind, Packet,
-    json::{JsonCursor, JsonWriter},
+    json::{JsonCursor, JsonWriter, decode_hex, write_hex_bytes},
     proto::*,
 };
 use crate::task::ctrl::{self, CfgChannel};
@@ -46,7 +46,8 @@ const MAX_DATA_BITRATE: u32 = 8_000_000;
 const MAX_STD_ID: u32 = 0x7FF;
 const MAX_EXT_ID: u32 = 0x1FFF_FFFF;
 const MAX_FILTERS: usize = 16;
-const CFG_RESP_BUF_LEN: usize = 768;
+const MAX_SAFE_STOP_FRAMES: usize = 4;
+const CFG_RESP_BUF_LEN: usize = 1280;
 
 const CAN_WIRE_HDR_LEN: usize = 8;
 const FLAG_EXT: u8 = 1 << 0;
@@ -160,6 +161,39 @@ impl CanFilterRule {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CanSafeStopFrame {
+    id: u32,
+    ext: bool,
+    fd: bool,
+    brs: bool,
+    len: u8,
+    data: [u8; 64],
+}
+
+impl CanSafeStopFrame {
+    const fn empty() -> Self {
+        Self {
+            id: 0,
+            ext: false,
+            fd: false,
+            brs: false,
+            len: 0,
+            data: [0; 64],
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.data[..usize::from(self.len)]
+    }
+}
+
+#[inline]
+const fn is_valid_fd_len(len: usize) -> bool {
+    matches!(len, 0..=8 | 12 | 16 | 20 | 24 | 32 | 48 | 64)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CanSetting {
     bitrate: u32,
     fd: bool,
@@ -170,6 +204,8 @@ struct CanSetting {
     auto_retransmit: bool,
     filters: [CanFilterRule; MAX_FILTERS],
     filter_count: usize,
+    safe_stop_seq: [CanSafeStopFrame; MAX_SAFE_STOP_FRAMES],
+    safe_stop_count: usize,
 }
 
 impl Default for CanSetting {
@@ -184,6 +220,8 @@ impl Default for CanSetting {
             auto_retransmit: true,
             filters: [CanFilterRule::empty(); MAX_FILTERS],
             filter_count: 0,
+            safe_stop_seq: [CanSafeStopFrame::empty(); MAX_SAFE_STOP_FRAMES],
+            safe_stop_count: 0,
         }
     }
 }
@@ -287,9 +325,71 @@ impl CanSetting {
                 next.filter_count = count;
                 Ok(())
             }
+            "safe_stop_seq" => {
+                let mut seq = [CanSafeStopFrame::empty(); MAX_SAFE_STOP_FRAMES];
+                let mut count = 0usize;
+                c.parse_array(|ec| {
+                    if count >= MAX_SAFE_STOP_FRAMES {
+                        return Err(());
+                    }
+                    let mut frame = CanSafeStopFrame::empty();
+                    let mut has_id = false;
+                    ec.parse_object(|fk, fc| match fk {
+                        "id" => {
+                            frame.id = fc.parse_u32()?;
+                            has_id = true;
+                            Ok(())
+                        }
+                        "ext" => {
+                            frame.ext = fc.parse_bool()?;
+                            Ok(())
+                        }
+                        "fd" => {
+                            frame.fd = fc.parse_bool()?;
+                            Ok(())
+                        }
+                        "brs" => {
+                            frame.brs = fc.parse_bool()?;
+                            Ok(())
+                        }
+                        "data" => {
+                            let hex = fc.parse_str()?;
+                            let n = decode_hex(hex, &mut frame.data)?;
+                            frame.len = n as u8;
+                            Ok(())
+                        }
+                        _ => Err(()),
+                    })?;
+                    if !has_id {
+                        return Err(());
+                    }
+                    let max_id = if frame.ext { MAX_EXT_ID } else { MAX_STD_ID };
+                    if frame.id > max_id {
+                        return Err(());
+                    }
+                    let len = usize::from(frame.len);
+                    if frame.fd {
+                        if !is_valid_fd_len(len) {
+                            return Err(());
+                        }
+                    } else if len > 8 || frame.brs {
+                        return Err(());
+                    }
+                    seq[count] = frame;
+                    count += 1;
+                    Ok(())
+                })?;
+                next.safe_stop_seq = seq;
+                next.safe_stop_count = count;
+                Ok(())
+            }
             _ => Err(()),
         })?;
         cur.finish()?;
+
+        if !next.fd && next.safe_stop_seq[..next.safe_stop_count].iter().any(|f| f.fd) {
+            return Err(());
+        }
 
         // 预检时钟分频，避免 `CanConfigurator::set_bitrate / set_fd_data_bitrate` 在不可达速率上 panic
         calc_can_timings(FDCAN_KERNEL_CLK, next.bitrate).map_err(|_| ())?;
@@ -317,6 +417,19 @@ impl CanSetting {
                 let _ = w.write_str(",");
             }
             let _ = write!(w, "{{\"ext\":{},\"id\":{},\"mask\":{}}}", r.ext, r.id, r.mask);
+        }
+        let _ = w.write_str("],\"safe_stop_seq\":[");
+        for (i, f) in self.safe_stop_seq[..self.safe_stop_count].iter().enumerate() {
+            if i > 0 {
+                let _ = w.write_str(",");
+            }
+            let _ = write!(
+                w,
+                "{{\"id\":{},\"ext\":{},\"fd\":{},\"brs\":{},\"data\":\"",
+                f.id, f.ext, f.fd, f.brs
+            );
+            let _ = write_hex_bytes(&mut w, f.as_bytes());
+            let _ = w.write_str("\"}");
         }
         let _ = w.write_str("]}");
         w.finish()
@@ -514,6 +627,40 @@ async fn read_can_wire(can: &mut Can<'_>, fd_mode: bool, out: &mut [u8]) -> Resu
     }
 }
 
+async fn send_safe_stop_seq(name: &'static str, can: &mut Can<'_>, setting: &CanSetting) {
+    if setting.safe_stop_count == 0 || setting.listen_only {
+        return;
+    }
+    info!(
+        "CAN [{}] sending safe_stop_seq ({} frames)",
+        name, setting.safe_stop_count
+    );
+    for f in &setting.safe_stop_seq[..setting.safe_stop_count] {
+        let id = if f.ext {
+            let Some(ext) = embedded_can::ExtendedId::new(f.id) else {
+                continue;
+            };
+            embedded_can::Id::Extended(ext)
+        } else {
+            let Some(std) = embedded_can::StandardId::new(f.id as u16) else {
+                continue;
+            };
+            embedded_can::Id::Standard(std)
+        };
+        if f.fd {
+            let hdr = Header::new_fd(id, f.len, false, f.brs && setting.brs);
+            if let Ok(frame) = FdFrame::new(hdr, f.as_bytes()) {
+                can.write_fd(&frame).await;
+            }
+        } else {
+            let hdr = Header::new(id, f.len, false);
+            if let Ok(frame) = Frame::new(hdr, f.as_bytes()) {
+                can.write(&frame).await;
+            }
+        }
+    }
+}
+
 #[embassy_executor::task(pool_size = 2)]
 async fn can_port_task(
     name: &'static str,
@@ -523,6 +670,7 @@ async fn can_port_task(
     let port = net::register(FrameKind::Normal, name);
     ctrl::register_cfg(port.id(), CAP_CFG_SETTING | CAP_CFG_ACTION, cfg_ch.sender());
     let cfg_rx = cfg_ch.receiver();
+    let mut safe_stop_rx = ctrl::subscribe_safe_stop();
 
     let mut setting = CanSetting::default();
     let mut resp_buf = [0u8; CFG_RESP_BUF_LEN];
@@ -534,20 +682,29 @@ async fn can_port_task(
         let mut can = hw.start(&setting);
 
         loop {
-            match select3(
+            match select4(
+                safe_stop_rx.changed(),
                 cfg_rx.receive(),
                 port.recv(),
                 read_can_wire(&mut can, setting.fd, &mut wire_buf),
             )
             .await
             {
-                Either3::First(cfg_pkt) => {
+                Either4::First(_) => {
+                    if ctrl::channel_state(port.id()) != CH_STATE_DISABLED {
+                        send_safe_stop_seq(name, &mut can, &setting).await;
+                    }
+                }
+                Either4::Second(cfg_pkt) => {
                     if handle_cfg_pkt(name, port.id(), &mut setting, &mut resp_buf, cfg_pkt).await {
                         // 退出内层循环以释放 `can`，在外层按新配置重新初始化 FDCAN
                         break;
                     }
                 }
-                Either3::Second(data_pkt) => {
+                Either4::Third(data_pkt) => {
+                    if ctrl::is_safe_stop() {
+                        continue;
+                    }
                     let raw = data_pkt.payload();
                     match ctrl::channel_state(port.id()) {
                         CH_STATE_DISABLED => {}
@@ -563,7 +720,7 @@ async fn can_port_task(
                         }
                     }
                 }
-                Either3::Third(rx_res) => match rx_res {
+                Either4::Fourth(rx_res) => match rx_res {
                     Ok(n) => {
                         if ctrl::channel_state(port.id()) == CH_STATE_ENABLED {
                             let _ = port.send(&wire_buf[..n]).await;

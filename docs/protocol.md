@@ -271,6 +271,14 @@
 | `+5` | 1B | `on_link_down` | 物理断链动作：`0=仅等超时`，`1=立即触发保护` |
 | `+6..+8` | 2B | `reserved` | 置 `0x0000` |
 
+* **喂狗与触发语义**：
+  * 收到 `NODE_HEARTBEAT (0x1003)`、通过 `0x1005` 启用看门狗（`timeout_ms > 0`）、或通过 `NODE_STATE (0x1004)` 切入 `READY / RUN` 时刷新看门狗计时器。
+  * 当 `timeout_ms > 0` 且节点未处于 `SAFE_STOP` 时：
+    * 超过 `timeout_ms` 未收到心跳 → 触发保护（`reason = 2 (Watchdog)`）。
+    * 若 `on_link_down = 1` 且物理链路从 Up 变为 Down → 立即触发保护（`reason = 3 (LinkDown)`）。
+  * 保护动作：`on_timeout = 0` 时节点切入 `SAFE_STOP`（各非 `DISABLED` 通道先按序发送各自的 `safe_stop_seq`，随后关闭下行 `0x88B6` 发送；上行接收仍保留）；`on_timeout = 1` 时整板复位。
+  * 退出 `SAFE_STOP`：上位机恢复通信后发送 `NODE_STATE (0x1004)` 切入 `RUN`（或 `READY`），节点自动恢复下行发送并重置看门狗计时。
+
 #### `0x0006 / 0x1006` `NODE_NET_STATS`
 * `GET (0x0006)` 请求、`SET (0x1006)` 清零请求及 `ACK (0x9006)` 应答 `Body`：均为空（`0B`）
 * `GET ACK (0x8006)` 应答 `Body`（`40B`，全为小端 `u32`）：
@@ -391,10 +399,23 @@
 | `idle_timeout_us` | `u32` | `0 ..= 1000000`（`0` = 仅按硬件 IDLE 断帧） | `20000` | 接收断帧空闲超时（μs） |
 | `turnaround_us` | `u32` | `0 ..= 100000` | `200` | 半双工收发切换保护间隔（μs） |
 | `max_frame_len` | `u16` | `1 ..= 1494` | `1024` | 单次透传分帧上限字节数（受外层 `Payload` `1494B` 限制） |
+| `safe_stop_seq` | `array` | `["hex...", ...]`（最多 4 帧，每帧 1..=32 字节） | `[]` | 节点进入 `SAFE_STOP` 时按顺序发送的安全停止十六进制字节帧序列（空数组表示不发送），发完后关闭通道下行发送 |
 
-* `0x1201` 下发示例（无末尾 `\0`，支持仅下发需修改的增量键）：
+* **`safe_stop_seq` 约束与行为**：
+  * 数组最多 `4` 帧，每帧为非空偶数长度十六进制字符串（`1 ..= 32` 字节，大小写均可，固件 `0x0201 / 0x9201` 回显小写）。
+  * 节点进入 `SAFE_STOP` 时，若该通道未处于 `DISABLED`，按数组顺序将每帧原始字节写入 UART（每帧发完后若 `turnaround_us > 0` 则等待 `turnaround_us`），随后关闭下行 `0x88B6` 发送。
+* `0x1201` 完整下发示例（无末尾 `\0`，亦支持仅下发需修改的增量键）：
   ```json
-  {"baud_rate":9600,"data_bits":8,"parity":"even","stop_bits":1,"idle_timeout_us":20000,"turnaround_us":200,"max_frame_len":1024}
+  {
+    "baud_rate": 9600,
+    "data_bits": 8,
+    "parity": "even",
+    "stop_bits": 1,
+    "idle_timeout_us": 20000,
+    "turnaround_us": 200,
+    "max_frame_len": 1024,
+    "safe_stop_seq": ["01060000000089ca", "02060000000089f9"]
+  }
   ```
 
 #### CAN / FDCAN 通道 `CFG_SETTING`（`*:can`）字典规范
@@ -411,20 +432,64 @@
 | `listen_only` | `bool` | `true` / `false` | `false` | 只听模式（仅监听总线，不发送 ACK） |
 | `auto_retransmit` | `bool` | `true` / `false` | `true` | 发送失败自动重传 |
 | `filters` | `array` | `[{"ext":bool,"id":u32,"mask":u32}, ...]` | `[]` | 硬件接收滤波表（空数组接收全部帧；最多 16 条，受硬件槽位限制：标准 ID ≤ 28 条、扩展 ID ≤ 8 条；`mask` 对应位为 `1` 须匹配） |
+| `safe_stop_seq` | `array` | `[{"id":u32,"ext":bool,"fd":bool,"brs":bool,"data":"hex"}, ...]`（最多 4 帧） | `[]` | 节点进入 `SAFE_STOP` 时按顺序发送的安全停止帧序列（`ext/fd/brs/data` 可选，默认 `false`/`""`；空数组表示不发送），发完后关闭通道下行发送 |
 
-* `0x1201` 下发示例（无末尾 `\0`，支持增量下发）：
+* **`safe_stop_seq` 元素字段与约束**（最多 `4` 帧）：
+
+  | 字段名 | 类型 | 必填 | 默认值 | 说明 |
+  | :--- | :---: | :---: | :---: | :--- |
+  | `id` | `u32` | 是 | — | 帧 ID（`ext=false` 为 `0..=0x7FF`；`ext=true` 为 `0..=0x1FFF_FFFF`） |
+  | `ext` | `bool` | 否 | `false` | 是否 29-bit 扩展帧 |
+  | `fd` | `bool` | 否 | `false` | 是否 CAN FD 帧（为 `true` 时要求通道本身 `fd=true`） |
+  | `brs` | `bool` | 否 | `false` | 是否数据段加速（仅 `fd=true` 时允许为 `true`） |
+  | `data` | `string` | 否 | `""` | 偶数长度十六进制字节串（经典 CAN `0..=8` 字节；CAN FD 须为合法 FD DLC 长度：`0..=8, 12, 16, 20, 24, 32, 48, 64` 字节） |
+
+  * 节点进入 `SAFE_STOP` 时，若通道未处于 `DISABLED` 且 `listen_only=false`，按数组顺序将每帧发往总线，随后关闭下行 `0x88B6` 发送。
+* `0x1201` 完整下发示例（无末尾 `\0`，支持增量下发；配置生效时固件自动热重建 FDCAN 外设并回显规范化完整 JSON）：
   ```json
-  {"bitrate":1000000,"fd":true,"brs":true,"data_bitrate":5000000,"tdc":true,"listen_only":false,"auto_retransmit":true,"filters":[]}
+  {
+    "bitrate": 1000000,
+    "fd": true,
+    "brs": true,
+    "data_bitrate": 5000000,
+    "tdc": true,
+    "listen_only": false,
+    "auto_retransmit": true,
+    "filters": [
+      {"ext": false, "id": 256, "mask": 2032},
+      {"ext": true, "id": 16777216, "mask": 536870656}
+    ],
+    "safe_stop_seq": [
+      {"id": 256, "ext": false, "fd": false, "brs": false, "data": "0000000000000000"},
+      {"id": 512, "ext": false, "fd": true, "brs": true, "data": "000000000000000000000000"}
+    ]
+  }
   ```
-* `CFG_ACTION (0x1202)` 支持 `{"cmd":"bus_recover"}` 触发 Bus-Off 恢复。
+* `CFG_ACTION (0x1202)` 支持 `{"cmd":"bus_recover"}` 触发 Bus-Off 恢复（成功回 `0x9202` 且 `Body = {"ok":true}`）。
 
-> **上位机统一配置文件**：上位机侧可将节点级参数（网卡、`node_mac`、`watchdog`）与各外设通道映射集中管理在同一份配置文件中（见 `docs/ethbridge.json`），启动完成 `NODE_DISCOVER` 后，按通道名将各条目的 `setting` 对象直接序列化并通过 `0x1201` 下发至对应 `ChId`。
+> **上位机统一配置文件**：上位机可将网卡参数、超时重试、节点运行态、心跳周期、看门狗策略及所有外设通道配置集中管理在 `docs/ethbridge.json` 中；下位机协议解析保持不变，由上位机按通道发现结果拆分为对应 `0x88B7` 控制帧依次下发（EtherCAT 与 I2S 暂未实现）。
 
 ---
 
-## 5. 上位机标准交互时序
+## 5. 上位机配置拆分映射与标准交互时序
 
-1. **绑定平面套接字**：分别按 `EtherType` 绑定 `0x88B7`（控制面）、`0x88B5`（高优实时面）与 `0x88B6`（普通数据面）原始套接字。
-2. **通道发现**：向 `0x88B7`（`ChId = 0xFF`）广播或单播发送 `NODE_DISCOVER (0x0001)`，解析 `0x8001` 应答建立本地 `"name:type" -> (ch_id, ethertype)` 路由表。
-3. **初始化与启动**：按需发送各通道 `CFG_SETTING (0x1201)` 配置参数与 `CH_STATE (0x1101)` 控制通道开关，再发送 `NODE_STATE (0x1004)` 切入 `RUN`。
-4. **运行期收发**：在 `0x88B5 / 0x88B6` 平面按 `20B` 外层头收发通道透传数据；在 `0x88B7` 平面周期发送 `NODE_HEARTBEAT (0x1003)` 保活并接收异步 `EVT_*` 事件。
+### 5.1 `docs/ethbridge.json` → `0x88B7` 控制帧拆分映射
+
+| JSON 字段路径 | 目标 `ChId` | 对应控制帧 (`CtrlWord`) | 编码方式与字段映射 |
+| :--- | :---: | :---: | :--- |
+| `interface` / `discover_timeout_ms` / `ctrl_timeout_ms` / `ctrl_retries` | — | 仅上位机使用 | 绑定原始套接字网卡、发现超时与控制面重试策略 |
+| `nodes[].rs485[].setting`<br>`nodes[].can[].setting` | `ch_id` | `0x1201` (`CFG_SETTING`) | 将 `setting` 对象直接序列化为无 `\0` UTF-8 JSON 下发 |
+| `nodes[].rs485[].state`<br>`nodes[].can[].state` | `ch_id` | `0x1101` (`CH_STATE`) | 4B 二进制 `[state, 0, 0, 0]`：`"disabled"=0`，`"enabled"=1`，`"loopback"=2` |
+| `nodes[].watchdog` | `0xFF` | `0x1005` (`NODE_WATCHDOG`) | 8B 二进制 `[timeout_ms(u32 LE), on_timeout, on_link_down, 0, 0]`：<br>• `on_timeout`：`"safe_stop"=0`，`"reboot"=1`<br>• `on_link_down`：`"wait_timeout"=0`，`"immediate"=1` |
+| `nodes[].target_state` | `0xFF` | `0x1004` (`NODE_STATE`) | 4B 二进制 `[target_state, 0, 0, 0]`：`"ready"=1`，`"run"=2` |
+| `nodes[].heartbeat_interval_ms` | `0xFF` | `0x1003` (`NODE_HEARTBEAT`) | 运行期按该周期发送 8B `host_time_us (u64 LE)` 保活（建议 `< watchdog.timeout_ms / 3`；`0` = 不发） |
+
+### 5.2 标准交互时序
+
+1. **绑定平面套接字**：按 `interface` 分别绑定 `0x88B7`（控制面）、`0x88B5`（高优实时面）与 `0x88B6`（普通数据面）原始套接字。
+2. **通道发现**：向 `0x88B7`（`ChId = 0xFF`）广播或向 `node_mac` 单播发送 `NODE_DISCOVER (0x0001)`，解析 `0x8001` 应答建立本地 `"name:type" -> (ch_id, ethertype)` 路由表。
+3. **按配置拆分下发并启动**：
+   1. 遍历 `rs485[]` 与 `can[]`，按 `channel` 查得 `ch_id` 后，依次发送 `CFG_SETTING (0x1201)`（下发 `setting`）与 `CH_STATE (0x1101)`（下发 `state`）；
+   2. 若配置了 `watchdog`，发送 `NODE_WATCHDOG (0x1005)` 启用宿主看门狗；
+   3. 发送 `NODE_STATE (0x1004)` 切入 `target_state`（通常为 `RUN`；若此前因看门狗进入 `SAFE_STOP`，同样通过此指令恢复下行发送）。
+4. **运行期收发**：在 `0x88B5 / 0x88B6` 平面按 `20B` 外层头收发通道透传数据；在 `0x88B7` 平面按 `heartbeat_interval_ms` 周期发送 `NODE_HEARTBEAT (0x1003)` 保活。

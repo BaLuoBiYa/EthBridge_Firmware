@@ -5,11 +5,13 @@
 use core::cell::RefCell;
 
 use cortex_m::peripheral::SCB;
-use defmt::info;
+use defmt::{info, warn};
+use embassy_futures::select::{Either3, select3};
 use embassy_stm32::uid;
 use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use embassy_sync::channel::{Channel, Receiver, Sender};
-use embassy_time::{Instant, Timer};
+use embassy_sync::watch::{self, Watch};
+use embassy_time::{Duration, Instant, Timer};
 
 use crate::net::{self, CH_SYSTEM, MAX_CHANNELS, MAX_PAYLOAD_LEN, MacAddr, Packet, proto::*};
 use crate::task::update;
@@ -123,6 +125,20 @@ fn set_channel_state(ch_id: u8, target: u8) -> Option<(u8, u8)> {
 static NODE_STATE: Mutex<CriticalSectionRawMutex, RefCell<NodeState>> =
     Mutex::new(RefCell::new(NodeState::new()));
 
+pub const SAFE_STOP_WATCHERS: usize = 8;
+pub type SafeStopReceiver =
+    watch::Receiver<'static, CriticalSectionRawMutex, u32, SAFE_STOP_WATCHERS>;
+
+static SAFE_STOP_WATCH: Watch<CriticalSectionRawMutex, u32, SAFE_STOP_WATCHERS> =
+    Watch::new_with(0);
+
+/// 订阅节点进入 `STATE_SAFE_STOP` 的广播事件（每进入一次 `SAFE_STOP` 递增版本号）
+pub fn subscribe_safe_stop() -> SafeStopReceiver {
+    SAFE_STOP_WATCH
+        .receiver()
+        .expect("ctrl: exceeded SAFE_STOP_WATCHERS")
+}
+
 /// 获取当前节点运行态快照（可在任意任务中调用）
 pub fn node_state() -> NodeState {
     NODE_STATE.lock(|cell| *cell.borrow())
@@ -133,22 +149,118 @@ pub fn current_state() -> u8 {
     NODE_STATE.lock(|cell| cell.borrow().curr)
 }
 
+/// 当前节点是否处于 `STATE_SAFE_STOP`（外设下行发送已关闭）
+#[inline]
+pub fn is_safe_stop() -> bool {
+    current_state() == STATE_SAFE_STOP
+}
+
 /// 由 MCU 内部或控制面更新节点运行态（仅接受 `STATE_INIT..=STATE_SAFE_STOP`）
 pub fn set_node_state(target: u8, reason: u8) -> Option<NodeState> {
     if target > STATE_SAFE_STOP {
         return None;
     }
-    Some(NODE_STATE.lock(|cell| {
+    let (state, entered_safe_stop) = NODE_STATE.lock(|cell| {
         let mut s = cell.borrow_mut();
+        let entered = target == STATE_SAFE_STOP && s.curr != STATE_SAFE_STOP;
         s.prev = s.curr;
         s.curr = target;
         s.reason = reason;
-        *s
-    }))
+        (*s, entered)
+    });
+    if entered_safe_stop {
+        let next_epoch = SAFE_STOP_WATCH.try_get().unwrap_or(0).wrapping_add(1);
+        SAFE_STOP_WATCH.sender().send(next_epoch);
+        warn!("CTRL: entered SAFE_STOP (reason={})", reason);
+    }
+    Some(state)
+}
+
+#[derive(Clone, Copy)]
+struct WatchdogConfig {
+    timeout_ms: u32,
+    on_timeout: u8,
+    on_link_down: u8,
+}
+
+impl WatchdogConfig {
+    const fn disabled() -> Self {
+        Self {
+            timeout_ms: 0,
+            on_timeout: WDG_ACTION_SAFE_STOP,
+            on_link_down: WDG_LINK_WAIT_TIMEOUT,
+        }
+    }
+
+    fn from_body(body: &[u8]) -> Option<Self> {
+        if body.len() != 8 {
+            return None;
+        }
+        let timeout_ms = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        let on_timeout = body[4];
+        let on_link_down = body[5];
+        if on_timeout > WDG_ACTION_REBOOT || on_link_down > WDG_LINK_IMMEDIATE {
+            return None;
+        }
+        Some(Self {
+            timeout_ms,
+            on_timeout,
+            on_link_down,
+        })
+    }
+
+    fn write_body(&self, out: &mut [u8]) -> usize {
+        out[0..4].copy_from_slice(&self.timeout_ms.to_le_bytes());
+        out[4] = self.on_timeout;
+        out[5] = self.on_link_down;
+        out[6] = 0;
+        out[7] = 0;
+        8
+    }
+}
+
+struct WatchdogState {
+    cfg: WatchdogConfig,
+    last_feed: Instant,
+    seen_link_up: bool,
+}
+
+impl WatchdogState {
+    fn new() -> Self {
+        Self {
+            cfg: WatchdogConfig::disabled(),
+            last_feed: Instant::now(),
+            seen_link_up: false,
+        }
+    }
+
+    #[inline]
+    fn feed(&mut self) {
+        self.last_feed = Instant::now();
+    }
+
+    #[inline]
+    fn deadline(&self) -> Instant {
+        self.last_feed + Duration::from_millis(u64::from(self.cfg.timeout_ms))
+    }
+
+    async fn trigger(&self, reason: u8) {
+        match self.cfg.on_timeout {
+            WDG_ACTION_REBOOT => {
+                warn!("CTRL: watchdog triggered REBOOT (reason={})", reason);
+                Timer::after_millis(20).await;
+                SCB::sys_reset();
+            }
+            _ => {
+                let _ = set_node_state(STATE_SAFE_STOP, reason);
+            }
+        }
+    }
 }
 
 async fn handle_node_req(
     resp_buf: &mut [u8; MAX_PAYLOAD_LEN],
+    wdg: &mut WatchdogState,
     dst_mac: MacAddr,
     ctrl_word: u16,
     seq: u32,
@@ -186,6 +298,7 @@ async fn handle_node_req(
                 send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_BAD_FRAME, 0).await;
                 return;
             }
+            wdg.feed();
             let uptime_us = Instant::now().as_micros();
             body_out[0..8].copy_from_slice(&uptime_us.to_le_bytes());
             body_out[8..16].copy_from_slice(&body[0..8]);
@@ -222,7 +335,38 @@ async fn handle_node_req(
                 send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_INVALID_ARG, 0).await;
                 return;
             };
+            if target == STATE_RUN || target == STATE_READY {
+                wdg.feed();
+            }
             let n = new_state.write_body(body_out);
+            send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, n).await;
+        }
+        CTRL_NODE_WATCHDOG_GET => {
+            if !body.is_empty() {
+                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_BAD_FRAME, 0).await;
+                return;
+            }
+            let n = wdg.cfg.write_body(body_out);
+            send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, n).await;
+        }
+        CTRL_NODE_WATCHDOG_SET => {
+            if body.len() != 8 {
+                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_BAD_FRAME, 0).await;
+                return;
+            }
+            let Some(next_cfg) = WatchdogConfig::from_body(body) else {
+                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_INVALID_ARG, 0).await;
+                return;
+            };
+            wdg.cfg = next_cfg;
+            if wdg.cfg.timeout_ms > 0 {
+                wdg.feed();
+            }
+            info!(
+                "CTRL: watchdog updated timeout={}ms on_timeout={} on_link_down={}",
+                wdg.cfg.timeout_ms, wdg.cfg.on_timeout, wdg.cfg.on_link_down
+            );
+            let n = wdg.cfg.write_body(body_out);
             send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, n).await;
         }
         _ => {
@@ -231,7 +375,11 @@ async fn handle_node_req(
     }
 }
 
-async fn dispatch_packet(resp_buf: &mut [u8; MAX_PAYLOAD_LEN], pkt: Packet) {
+async fn dispatch_packet(
+    resp_buf: &mut [u8; MAX_PAYLOAD_LEN],
+    wdg: &mut WatchdogState,
+    pkt: Packet,
+) {
     let payload = pkt.payload();
     if payload.len() < CTRL_HDR_LEN {
         return;
@@ -255,7 +403,15 @@ async fn dispatch_packet(resp_buf: &mut [u8; MAX_PAYLOAD_LEN], pkt: Packet) {
                 send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_INVALID_ARG, 0).await;
                 return;
             }
-            handle_node_req(resp_buf, src_mac, ctrl_word, seq, &payload[CTRL_HDR_LEN..]).await;
+            handle_node_req(
+                resp_buf,
+                wdg,
+                src_mac,
+                ctrl_word,
+                seq,
+                &payload[CTRL_HDR_LEN..],
+            )
+            .await;
         }
         GROUP_CH => {
             if net::channel_desc(ch_id).is_none() {
@@ -335,14 +491,58 @@ async fn dispatch_packet(resp_buf: &mut [u8; MAX_PAYLOAD_LEN], pkt: Packet) {
     }
 }
 
-/// `0x88B7` 控制面路由与节点管理主任务
+/// `0x88B7` 控制面路由与节点管理主任务（含宿主连接看门狗监控）
 #[embassy_executor::task]
 pub async fn ctrl_task() -> ! {
     let config_rx = net::config_receiver();
     let mut resp_buf = [0u8; MAX_PAYLOAD_LEN];
+    let mut wdg = WatchdogState::new();
 
     loop {
-        let pkt = config_rx.receive().await;
-        dispatch_packet(&mut resp_buf, pkt).await;
+        let link_up = net::is_link_up();
+        if link_up {
+            wdg.seen_link_up = true;
+        }
+
+        let monitor_active = wdg.cfg.timeout_ms > 0 && !is_safe_stop();
+        if monitor_active
+            && wdg.cfg.on_link_down == WDG_LINK_IMMEDIATE
+            && wdg.seen_link_up
+            && !link_up
+        {
+            wdg.trigger(REASON_LINK_DOWN).await;
+            continue;
+        }
+
+        let wdg_timeout = async {
+            if monitor_active {
+                Timer::at(wdg.deadline()).await;
+            } else {
+                core::future::pending::<()>().await;
+            }
+        };
+
+        let link_drop = async {
+            if monitor_active && wdg.cfg.on_link_down == WDG_LINK_IMMEDIATE {
+                if !wdg.seen_link_up {
+                    net::wait_link_up().await;
+                }
+                net::wait_link_down().await;
+            } else {
+                core::future::pending::<()>().await;
+            }
+        };
+
+        match select3(config_rx.receive(), wdg_timeout, link_drop).await {
+            Either3::First(pkt) => {
+                dispatch_packet(&mut resp_buf, &mut wdg, pkt).await;
+            }
+            Either3::Second(()) => {
+                wdg.trigger(REASON_WATCHDOG).await;
+            }
+            Either3::Third(()) => {
+                wdg.trigger(REASON_LINK_DOWN).await;
+            }
+        }
     }
 }

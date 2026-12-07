@@ -19,6 +19,8 @@ pub const CTRL_NODE_INFO_GET: u16 = 0x0002;
 pub const CTRL_NODE_HEARTBEAT_SET: u16 = 0x1003;
 pub const CTRL_NODE_STATE_GET: u16 = 0x0004;
 pub const CTRL_NODE_STATE_SET: u16 = 0x1004;
+pub const CTRL_NODE_WATCHDOG_GET: u16 = 0x0005;
+pub const CTRL_NODE_WATCHDOG_SET: u16 = 0x1005;
 pub const CTRL_CH_STATE_GET: u16 = 0x0101;
 pub const CTRL_CH_STATE_SET: u16 = 0x1101;
 pub const CTRL_CFG_SETTING_GET: u16 = 0x0201;
@@ -49,6 +51,13 @@ pub const REBOOT_MAGIC: [u8; 3] = *b"RST";
 
 pub const REASON_BOOT: u8 = 0;
 pub const REASON_HOST_CMD: u8 = 1;
+pub const REASON_WATCHDOG: u8 = 2;
+pub const REASON_LINK_DOWN: u8 = 3;
+
+pub const WDG_ACTION_SAFE_STOP: u8 = 0;
+pub const WDG_ACTION_REBOOT: u8 = 1;
+pub const WDG_LINK_WAIT_TIMEOUT: u8 = 0;
+pub const WDG_LINK_IMMEDIATE: u8 = 1;
 
 pub const CH_STATE_DISABLED: u8 = 0;
 pub const CH_STATE_ENABLED: u8 = 1;

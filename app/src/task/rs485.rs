@@ -5,7 +5,7 @@
 use core::fmt::Write;
 
 use defmt::{info, warn};
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either4, select4};
 use embassy_stm32::{
     mode::Async,
     usart::{self, DataBits, Parity, StopBits, Uart},
@@ -14,7 +14,7 @@ use embassy_time::{Duration, Timer, with_timeout};
 
 use crate::net::{
     self, FrameKind, MAX_PAYLOAD_LEN, Packet,
-    json::{JsonCursor, JsonWriter},
+    json::{JsonCursor, JsonWriter, decode_hex, write_hex_bytes},
     proto::*,
 };
 use crate::task::ctrl::{self, CfgChannel};
@@ -23,7 +23,9 @@ const MIN_BAUD_RATE: u32 = 1_200;
 const MAX_BAUD_RATE: u32 = 20_000_000;
 const MAX_IDLE_TIMEOUT_US: u32 = 1_000_000;
 const MAX_TURNAROUND_US: u32 = 100_000;
-const CFG_RESP_BUF_LEN: usize = 256;
+const MAX_SAFE_STOP_FRAMES: usize = 4;
+const MAX_SAFE_STOP_FRAME_LEN: usize = 32;
+const CFG_RESP_BUF_LEN: usize = 512;
 
 static CFG_CH_USART1: CfgChannel = CfgChannel::new();
 static CFG_CH_USART6: CfgChannel = CfgChannel::new();
@@ -65,6 +67,26 @@ impl ParityKind {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SafeStopFrame {
+    len: u8,
+    data: [u8; MAX_SAFE_STOP_FRAME_LEN],
+}
+
+impl SafeStopFrame {
+    const fn empty() -> Self {
+        Self {
+            len: 0,
+            data: [0; MAX_SAFE_STOP_FRAME_LEN],
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.data[..usize::from(self.len)]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Rs485Setting {
     baud_rate: u32,
     data_bits: u8,
@@ -73,6 +95,8 @@ struct Rs485Setting {
     idle_timeout_us: u32,
     turnaround_us: u32,
     max_frame_len: u16,
+    safe_stop_seq: [SafeStopFrame; MAX_SAFE_STOP_FRAMES],
+    safe_stop_count: usize,
 }
 
 impl Default for Rs485Setting {
@@ -85,6 +109,8 @@ impl Default for Rs485Setting {
             idle_timeout_us: 20_000,
             turnaround_us: 200,
             max_frame_len: 1024,
+            safe_stop_seq: [SafeStopFrame::empty(); MAX_SAFE_STOP_FRAMES],
+            safe_stop_count: 0,
         }
     }
 }
@@ -148,6 +174,28 @@ impl Rs485Setting {
                 next.max_frame_len = v;
                 Ok(())
             }
+            "safe_stop_seq" => {
+                let mut seq = [SafeStopFrame::empty(); MAX_SAFE_STOP_FRAMES];
+                let mut count = 0usize;
+                c.parse_array(|elem| {
+                    if count >= MAX_SAFE_STOP_FRAMES {
+                        return Err(());
+                    }
+                    let hex = elem.parse_str()?;
+                    let mut frame = SafeStopFrame::empty();
+                    let n = decode_hex(hex, &mut frame.data)?;
+                    if n == 0 {
+                        return Err(());
+                    }
+                    frame.len = n as u8;
+                    seq[count] = frame;
+                    count += 1;
+                    Ok(())
+                })?;
+                next.safe_stop_seq = seq;
+                next.safe_stop_count = count;
+                Ok(())
+            }
             _ => Err(()),
         })?;
         cur.finish()?;
@@ -158,7 +206,7 @@ impl Rs485Setting {
         let mut w = JsonWriter::new(out);
         let _ = write!(
             w,
-            "{{\"baud_rate\":{},\"data_bits\":{},\"parity\":\"{}\",\"stop_bits\":{},\"idle_timeout_us\":{},\"turnaround_us\":{},\"max_frame_len\":{}}}",
+            "{{\"baud_rate\":{},\"data_bits\":{},\"parity\":\"{}\",\"stop_bits\":{},\"idle_timeout_us\":{},\"turnaround_us\":{},\"max_frame_len\":{},\"safe_stop_seq\":[",
             self.baud_rate,
             self.data_bits,
             self.parity.as_str(),
@@ -167,6 +215,15 @@ impl Rs485Setting {
             self.turnaround_us,
             self.max_frame_len
         );
+        for (i, frame) in self.safe_stop_seq[..self.safe_stop_count].iter().enumerate() {
+            if i > 0 {
+                let _ = write!(w, ",");
+            }
+            let _ = write!(w, "\"");
+            let _ = write_hex_bytes(&mut w, frame.as_bytes());
+            let _ = write!(w, "\"");
+        }
+        let _ = write!(w, "]}}");
         w.finish()
     }
 
@@ -259,6 +316,27 @@ async fn handle_cfg_pkt(
     }
 }
 
+async fn send_safe_stop_seq(
+    name: &'static str,
+    uart: &mut Uart<'static, Async>,
+    setting: &Rs485Setting,
+) {
+    if setting.safe_stop_count == 0 {
+        return;
+    }
+    info!(
+        "RS485 [{}] sending safe_stop_seq ({} frames)",
+        name, setting.safe_stop_count
+    );
+    for frame in &setting.safe_stop_seq[..setting.safe_stop_count] {
+        if let Err(e) = uart.write(frame.as_bytes()).await {
+            warn!("RS485 [{}] safe_stop tx err: {:?}", name, e);
+        } else if setting.turnaround_us > 0 {
+            Timer::after_micros(u64::from(setting.turnaround_us)).await;
+        }
+    }
+}
+
 #[embassy_executor::task(pool_size = 4)]
 async fn rs485_port_task(
     name: &'static str,
@@ -268,6 +346,7 @@ async fn rs485_port_task(
     let port = net::register(FrameKind::Normal, name);
     ctrl::register_cfg(port.id(), CAP_CFG_SETTING, cfg_ch.sender());
     let cfg_rx = cfg_ch.receiver();
+    let mut safe_stop_rx = ctrl::subscribe_safe_stop();
 
     let mut setting = Rs485Setting::default();
     let _ = apply_uart_config(&mut uart, &setting.to_usart_config());
@@ -279,20 +358,26 @@ async fn rs485_port_task(
 
     loop {
         let max_len = usize::from(setting.max_frame_len).min(MAX_PAYLOAD_LEN);
-        match select3(
+        match select4(
+            safe_stop_rx.changed(),
             cfg_rx.receive(),
             port.recv(),
             uart.read_until_idle(&mut rx_buf[..max_len]),
         )
         .await
         {
-            Either3::First(cfg_pkt) => {
+            Either4::First(_) => {
+                if ctrl::channel_state(port.id()) != CH_STATE_DISABLED {
+                    send_safe_stop_seq(name, &mut uart, &setting).await;
+                }
+            }
+            Either4::Second(cfg_pkt) => {
                 handle_cfg_pkt(name, port.id(), &mut uart, &mut setting, &mut resp_buf, cfg_pkt)
                     .await;
             }
-            Either3::Second(data_pkt) => {
+            Either4::Third(data_pkt) => {
                 let data = data_pkt.payload();
-                if data.is_empty() {
+                if data.is_empty() || ctrl::is_safe_stop() {
                     continue;
                 }
                 match ctrl::channel_state(port.id()) {
@@ -309,7 +394,7 @@ async fn rs485_port_task(
                     }
                 }
             }
-            Either3::Third(rx_res) => match rx_res {
+            Either4::Fourth(rx_res) => match rx_res {
                 Ok(mut total) if total > 0 => {
                     // 若配置了软件断帧超时，则在该窗口内继续拼装同一帧数据，直到超时或达到上限
                     if setting.idle_timeout_us > 0 {
