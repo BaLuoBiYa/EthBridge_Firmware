@@ -383,7 +383,7 @@ async fn rs485_port_task(
                 match ctrl::channel_state(port.id()) {
                     CH_STATE_DISABLED => {}
                     CH_STATE_LOOPBACK => {
-                        let _ = port.send(data).await;
+                        let _ = port.try_send(data);
                     }
                     _ => {
                         if let Err(e) = uart.write(data).await {
@@ -414,7 +414,7 @@ async fn rs485_port_task(
                         }
                     }
                     if ctrl::channel_state(port.id()) == CH_STATE_ENABLED {
-                        let _ = port.send(&rx_buf[..total]).await;
+                        let _ = port.try_send(&rx_buf[..total]);
                     }
                 }
                 Ok(_) => {}

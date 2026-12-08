@@ -451,10 +451,6 @@ fn parse_action_cmd(json: &[u8]) -> Result<&str, ()> {
 }
 
 fn encode_can_wire(header: &Header, data: &[u8], out: &mut [u8]) -> Option<usize> {
-    let total = CAN_WIRE_HDR_LEN + data.len();
-    if total > out.len() || data.len() > 64 {
-        return None;
-    }
     let (raw_id, is_ext) = match *header.id() {
         embedded_can::Id::Standard(id) => (u32::from(id.as_raw()), false),
         embedded_can::Id::Extended(id) => (id.as_raw(), true),
@@ -471,6 +467,24 @@ fn encode_can_wire(header: &Header, data: &[u8], out: &mut [u8]) -> Option<usize
     }
     if header.bit_rate_switching() {
         flags |= FLAG_BRS;
+    }
+
+    if header.rtr() {
+        let rtr_len = header.len().min(8);
+        let total = CAN_WIRE_HDR_LEN + usize::from(rtr_len);
+        if total > out.len() {
+            return None;
+        }
+        out[0..4].copy_from_slice(&raw_id.to_le_bytes());
+        out[4] = flags;
+        out[5] = rtr_len;
+        out[6..total].fill(0);
+        return Some(total);
+    }
+
+    let total = CAN_WIRE_HDR_LEN + data.len();
+    if total > out.len() || data.len() > 64 {
+        return None;
     }
     out[0..4].copy_from_slice(&raw_id.to_le_bytes());
     out[4] = flags;
@@ -709,7 +723,7 @@ async fn can_port_task(
                     match ctrl::channel_state(port.id()) {
                         CH_STATE_DISABLED => {}
                         CH_STATE_LOOPBACK => {
-                            let _ = port.send(raw).await;
+                            let _ = port.try_send(raw);
                         }
                         _ => {
                             if !setting.listen_only
@@ -723,7 +737,7 @@ async fn can_port_task(
                 Either4::Fourth(rx_res) => match rx_res {
                     Ok(n) => {
                         if ctrl::channel_state(port.id()) == CH_STATE_ENABLED {
-                            let _ = port.send(&wire_buf[..n]).await;
+                            let _ = port.try_send(&wire_buf[..n]);
                         }
                     }
                     Err(()) => {

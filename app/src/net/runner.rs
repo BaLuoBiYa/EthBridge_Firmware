@@ -11,9 +11,12 @@ use embassy_sync::{
 };
 use embassy_time::{Duration, Instant, Timer};
 
-use super::frame::{
-    BROADCAST_MAC, ChannelDesc, FrameKind, MAX_PAYLOAD_LEN, MacAddr, TOTAL_HDR_LEN, decode, encode,
-    is_unicast_mac,
+use super::{
+    frame::{
+        ChannelDesc, DecodeError, FrameKind, MAX_PAYLOAD_LEN, MacAddr, TOTAL_HDR_LEN, decode,
+        encode, is_unicast_mac,
+    },
+    proto::{CTRL_HDR_LEN, FLAG_WRITE, ROLE_MASK, ROLE_REQ},
 };
 
 /// 单块板卡最大支持注册的外设通道数 (`ch_id` 范围 `0..MAX_CHANNELS`)
@@ -134,6 +137,174 @@ pub(super) static LINK_WATCH: Watch<CriticalSectionRawMutex, bool, 4> = Watch::n
 pub(super) static PEER_WATCH: Watch<CriticalSectionRawMutex, Option<MacAddr>, 4> =
     Watch::new_with(None);
 
+/// `0x0006` `NODE_NET_STATS` 三平面全局统计快照（小端编码固定 `40B`）
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NodeNetStats {
+    pub high_rx_frames: u32,
+    pub high_tx_frames: u32,
+    pub norm_rx_frames: u32,
+    pub norm_tx_frames: u32,
+    pub cfg_rx_frames: u32,
+    pub cfg_tx_frames: u32,
+    pub high_overwrite_cnt: u32,
+    pub rx_drop_cnt: u32,
+    pub tx_drop_cnt: u32,
+    pub bad_frame_cnt: u32,
+}
+
+impl NodeNetStats {
+    pub const WIRE_LEN: usize = 40;
+
+    pub const fn new() -> Self {
+        Self {
+            high_rx_frames: 0,
+            high_tx_frames: 0,
+            norm_rx_frames: 0,
+            norm_tx_frames: 0,
+            cfg_rx_frames: 0,
+            cfg_tx_frames: 0,
+            high_overwrite_cnt: 0,
+            rx_drop_cnt: 0,
+            tx_drop_cnt: 0,
+            bad_frame_cnt: 0,
+        }
+    }
+
+    pub fn write_le_bytes(&self, out: &mut [u8]) -> usize {
+        out[0..4].copy_from_slice(&self.high_rx_frames.to_le_bytes());
+        out[4..8].copy_from_slice(&self.high_tx_frames.to_le_bytes());
+        out[8..12].copy_from_slice(&self.norm_rx_frames.to_le_bytes());
+        out[12..16].copy_from_slice(&self.norm_tx_frames.to_le_bytes());
+        out[16..20].copy_from_slice(&self.cfg_rx_frames.to_le_bytes());
+        out[20..24].copy_from_slice(&self.cfg_tx_frames.to_le_bytes());
+        out[24..28].copy_from_slice(&self.high_overwrite_cnt.to_le_bytes());
+        out[28..32].copy_from_slice(&self.rx_drop_cnt.to_le_bytes());
+        out[32..36].copy_from_slice(&self.tx_drop_cnt.to_le_bytes());
+        out[36..40].copy_from_slice(&self.bad_frame_cnt.to_le_bytes());
+        Self::WIRE_LEN
+    }
+}
+
+/// `0x0103` `CH_STATS` 单通道传输层统计快照（小端编码固定 `32B`）
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChannelStats {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_frames: u32,
+    pub tx_frames: u32,
+    pub rx_drop_cnt: u32,
+    pub tx_drop_cnt: u32,
+}
+
+impl ChannelStats {
+    pub const WIRE_LEN: usize = 32;
+
+    pub const fn new() -> Self {
+        Self {
+            rx_bytes: 0,
+            tx_bytes: 0,
+            rx_frames: 0,
+            tx_frames: 0,
+            rx_drop_cnt: 0,
+            tx_drop_cnt: 0,
+        }
+    }
+
+    pub fn write_le_bytes(&self, out: &mut [u8]) -> usize {
+        out[0..8].copy_from_slice(&self.rx_bytes.to_le_bytes());
+        out[8..16].copy_from_slice(&self.tx_bytes.to_le_bytes());
+        out[16..20].copy_from_slice(&self.rx_frames.to_le_bytes());
+        out[20..24].copy_from_slice(&self.tx_frames.to_le_bytes());
+        out[24..28].copy_from_slice(&self.rx_drop_cnt.to_le_bytes());
+        out[28..32].copy_from_slice(&self.tx_drop_cnt.to_le_bytes());
+        Self::WIRE_LEN
+    }
+}
+
+struct StatsStore {
+    net: NodeNetStats,
+    ch: [ChannelStats; MAX_CHANNELS],
+}
+
+impl StatsStore {
+    const fn new() -> Self {
+        Self {
+            net: NodeNetStats::new(),
+            ch: [ChannelStats::new(); MAX_CHANNELS],
+        }
+    }
+}
+
+static STATS: Mutex<CriticalSectionRawMutex, RefCell<StatsStore>> =
+    Mutex::new(RefCell::new(StatsStore::new()));
+
+/// 读取三平面全局收发统计快照
+pub fn net_stats() -> NodeNetStats {
+    STATS.lock(|cell| cell.borrow().net)
+}
+
+/// 清零三平面全局收发统计
+pub fn reset_net_stats() {
+    STATS.lock(|cell| cell.borrow_mut().net = NodeNetStats::new());
+}
+
+/// 读取指定通道传输层收发统计快照
+pub fn channel_stats(ch_id: u8) -> ChannelStats {
+    let idx = usize::from(ch_id);
+    if idx >= MAX_CHANNELS {
+        return ChannelStats::new();
+    }
+    STATS.lock(|cell| cell.borrow().ch[idx])
+}
+
+/// 清零指定通道传输层收发统计
+pub fn reset_channel_stats(ch_id: u8) {
+    let idx = usize::from(ch_id);
+    if idx < MAX_CHANNELS {
+        STATS.lock(|cell| cell.borrow_mut().ch[idx] = ChannelStats::new());
+    }
+}
+
+fn purge_tx_channel<const N: usize>(
+    ch: &Channel<CriticalSectionRawMutex, Packet, N>,
+    ch_id: u8,
+) -> u32 {
+    let total = ch.len();
+    let mut purged = 0u32;
+    for _ in 0..total {
+        let Ok(pkt) = ch.try_receive() else {
+            break;
+        };
+        if pkt.ch_id == ch_id && pkt.kind != FrameKind::Config {
+            purged = purged.wrapping_add(1);
+        } else {
+            let _ = ch.try_send(pkt);
+        }
+    }
+    purged
+}
+
+/// 清空指定通道在节点侧积压的软件收发队列，返回实际清除的数据帧数
+pub fn flush_channel(ch_id: u8, flush_rx: bool, flush_tx: bool) -> u32 {
+    let idx = usize::from(ch_id);
+    if idx >= MAX_CHANNELS {
+        return 0;
+    }
+    STATS.lock(|_| {
+        let mut purged = 0u32;
+        if flush_rx {
+            while RX_CHANNELS[idx].try_receive().is_ok() {
+                purged = purged.wrapping_add(1);
+            }
+        }
+        if flush_tx {
+            purged = purged.wrapping_add(purge_tx_channel(&TX_HIGH, ch_id));
+            purged = purged.wrapping_add(purge_tx_channel(&TX_NORM, ch_id));
+        }
+        purged
+    })
+}
+
 /// 注册一个板载外设通道（如 `register(FrameKind::Normal, "usart1:rs485")`），自动分配 `ch_id`
 pub(super) fn register_channel(kind: FrameKind, name: &'static str) -> (u8, RxReceiver) {
     assert!(
@@ -180,9 +351,9 @@ pub(super) async fn enqueue_tx(
     ch_id: u8,
     payload: &[u8],
 ) -> bool {
-    let target = dst_mac
-        .or_else(|| PEER_WATCH.try_get().flatten())
-        .unwrap_or(BROADCAST_MAC);
+    let Some(target) = dst_mac.or_else(|| PEER_WATCH.try_get().flatten()) else {
+        return false;
+    };
     let Some(pkt) = Packet::new(target, kind, ch_id, payload) else {
         return false;
     };
@@ -201,9 +372,9 @@ pub(super) fn try_enqueue_tx(
     ch_id: u8,
     payload: &[u8],
 ) -> bool {
-    let target = dst_mac
-        .or_else(|| PEER_WATCH.try_get().flatten())
-        .unwrap_or(BROADCAST_MAC);
+    let Some(target) = dst_mac.or_else(|| PEER_WATCH.try_get().flatten()) else {
+        return false;
+    };
     let Some(pkt) = Packet::new(target, kind, ch_id, payload) else {
         return false;
     };
@@ -214,6 +385,15 @@ pub(super) fn try_enqueue_tx(
     };
     if ok {
         TX_WAKER.wake();
+    } else {
+        STATS.lock(|cell| {
+            let mut st = cell.borrow_mut();
+            st.net.tx_drop_cnt = st.net.tx_drop_cnt.wrapping_add(1);
+            let idx = usize::from(ch_id);
+            if kind != FrameKind::Config && idx < MAX_CHANNELS {
+                st.ch[idx].tx_drop_cnt = st.ch[idx].tx_drop_cnt.wrapping_add(1);
+            }
+        });
     }
     ok
 }
@@ -255,47 +435,109 @@ pub async fn run<D: Driver>(mut driver: D) -> ! {
                 break;
             };
             rx_tok.consume(|raw| {
-                let Some(frame) = decode(raw, local_mac) else {
-                    return;
-                };
-
-                let should_learn_peer = match frame.kind {
-                    FrameKind::HighPrio | FrameKind::Normal => true,
-                    FrameKind::Config => {
-                        frame.payload.len() >= 2
-                            && (u16::from_le_bytes([frame.payload[0], frame.payload[1]]) & 0x1000)
-                                != 0
+                let frame = match decode(raw, local_mac) {
+                    Ok(f) => f,
+                    Err(DecodeError::Ignored) => return,
+                    Err(DecodeError::BadFrame) => {
+                        STATS.lock(|cell| {
+                            let mut st = cell.borrow_mut();
+                            st.net.bad_frame_cnt = st.net.bad_frame_cnt.wrapping_add(1);
+                        });
+                        return;
                     }
                 };
-                if should_learn_peer
-                    && is_unicast_mac(frame.src_mac)
+
+                // 0x88B7 控制面：校验 8B 控制子头与 REQ 角色，按 Write 位学习对端单播 MAC，投入 RX_CONFIG
+                if frame.kind == FrameKind::Config {
+                    if frame.payload.len() < CTRL_HDR_LEN {
+                        STATS.lock(|cell| {
+                            let mut st = cell.borrow_mut();
+                            st.net.bad_frame_cnt = st.net.bad_frame_cnt.wrapping_add(1);
+                        });
+                        return;
+                    }
+                    let ctrl_word = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+                    if (ctrl_word & ROLE_MASK) != ROLE_REQ {
+                        STATS.lock(|cell| {
+                            let mut st = cell.borrow_mut();
+                            st.net.bad_frame_cnt = st.net.bad_frame_cnt.wrapping_add(1);
+                        });
+                        return;
+                    }
+                    if (ctrl_word & FLAG_WRITE) != 0
+                        && is_unicast_mac(frame.src_mac)
+                        && PEER_WATCH.try_get().flatten() != Some(frame.src_mac)
+                    {
+                        PEER_WATCH.sender().send(Some(frame.src_mac));
+                    }
+
+                    if let Some(pkt) =
+                        Packet::new(frame.src_mac, frame.kind, frame.ch_id, frame.payload)
+                    {
+                        let accepted = RX_CONFIG.try_send(pkt).is_ok();
+                        STATS.lock(|cell| {
+                            let mut st = cell.borrow_mut();
+                            if accepted {
+                                st.net.cfg_rx_frames = st.net.cfg_rx_frames.wrapping_add(1);
+                            } else {
+                                st.net.rx_drop_cnt = st.net.rx_drop_cnt.wrapping_add(1);
+                            }
+                        });
+                    }
+                    return;
+                }
+
+                // 0x88B5 / 0x88B6 数据面：自动学习对端单播 MAC，并按 1B `ch_id` 进行 O(1) 数组寻址投递
+                if is_unicast_mac(frame.src_mac)
                     && PEER_WATCH.try_get().flatten() != Some(frame.src_mac)
                 {
                     PEER_WATCH.sender().send(Some(frame.src_mac));
                 }
 
-                // 全部 0x88B7 控制帧统一投入 RX_CONFIG 队列，由控制面路由任务解析分发
-                if frame.kind == FrameKind::Config {
-                    if let Some(pkt) =
-                        Packet::new(frame.src_mac, frame.kind, frame.ch_id, frame.payload)
-                    {
-                        let _ = RX_CONFIG.try_send(pkt);
-                    }
-                    return;
-                }
-
-                // 普通透传与高优实时帧：直接按 1B `ch_id` 进行 O(1) 数组寻址投递
                 let idx = usize::from(frame.ch_id);
                 let registered =
                     idx < MAX_CHANNELS && REGISTRY.lock(|c| c.borrow().entries[idx].is_some());
-                if registered
-                    && let Some(pkt) =
-                        Packet::new(frame.src_mac, frame.kind, frame.ch_id, frame.payload)
+                if !registered {
+                    STATS.lock(|cell| {
+                        let mut st = cell.borrow_mut();
+                        st.net.rx_drop_cnt = st.net.rx_drop_cnt.wrapping_add(1);
+                    });
+                    return;
+                }
+
+                let payload_bytes = frame.payload.len() as u64;
+                if let Some(pkt) =
+                    Packet::new(frame.src_mac, frame.kind, frame.ch_id, frame.payload)
                 {
+                    let mut overwritten = false;
                     if frame.kind == FrameKind::HighPrio && RX_CHANNELS[idx].is_full() {
-                        let _ = RX_CHANNELS[idx].try_receive();
+                        overwritten = RX_CHANNELS[idx].try_receive().is_ok();
                     }
-                    let _ = RX_CHANNELS[idx].try_send(pkt);
+                    let accepted = RX_CHANNELS[idx].try_send(pkt).is_ok();
+                    STATS.lock(|cell| {
+                        let mut st = cell.borrow_mut();
+                        if accepted {
+                            match frame.kind {
+                                FrameKind::HighPrio => {
+                                    st.net.high_rx_frames = st.net.high_rx_frames.wrapping_add(1);
+                                }
+                                FrameKind::Normal => {
+                                    st.net.norm_rx_frames = st.net.norm_rx_frames.wrapping_add(1);
+                                }
+                                FrameKind::Config => {}
+                            }
+                            if overwritten {
+                                st.net.high_overwrite_cnt =
+                                    st.net.high_overwrite_cnt.wrapping_add(1);
+                                st.ch[idx].rx_drop_cnt = st.ch[idx].rx_drop_cnt.wrapping_add(1);
+                            }
+                            st.ch[idx].rx_frames = st.ch[idx].rx_frames.wrapping_add(1);
+                            st.ch[idx].rx_bytes = st.ch[idx].rx_bytes.wrapping_add(payload_bytes);
+                        } else {
+                            st.net.rx_drop_cnt = st.net.rx_drop_cnt.wrapping_add(1);
+                            st.ch[idx].rx_drop_cnt = st.ch[idx].rx_drop_cnt.wrapping_add(1);
+                        }
+                    });
                 }
             });
             rx_cnt += 1;
@@ -324,6 +566,31 @@ pub async fn run<D: Driver>(mut driver: D) -> ! {
                     pkt.ch_id,
                     pkt.payload(),
                 );
+            });
+
+            STATS.lock(|cell| {
+                let mut st = cell.borrow_mut();
+                let idx = usize::from(pkt.ch_id);
+                let bytes = u64::from(pkt.payload_len);
+                match pkt.kind {
+                    FrameKind::HighPrio => {
+                        st.net.high_tx_frames = st.net.high_tx_frames.wrapping_add(1);
+                        if idx < MAX_CHANNELS {
+                            st.ch[idx].tx_frames = st.ch[idx].tx_frames.wrapping_add(1);
+                            st.ch[idx].tx_bytes = st.ch[idx].tx_bytes.wrapping_add(bytes);
+                        }
+                    }
+                    FrameKind::Normal => {
+                        st.net.norm_tx_frames = st.net.norm_tx_frames.wrapping_add(1);
+                        if idx < MAX_CHANNELS {
+                            st.ch[idx].tx_frames = st.ch[idx].tx_frames.wrapping_add(1);
+                            st.ch[idx].tx_bytes = st.ch[idx].tx_bytes.wrapping_add(bytes);
+                        }
+                    }
+                    FrameKind::Config => {
+                        st.net.cfg_tx_frames = st.net.cfg_tx_frames.wrapping_add(1);
+                    }
+                }
             });
         }
 

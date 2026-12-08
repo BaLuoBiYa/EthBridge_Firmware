@@ -9,6 +9,7 @@ pub const ROLE_REQ: u16 = 0x0000;
 pub const ROLE_ACK: u16 = 0x8000;
 pub const ROLE_NACK: u16 = 0xC000;
 pub const FLAG_NO_ACK: u16 = 0x2000;
+pub const FLAG_WRITE: u16 = 0x1000;
 
 pub const GROUP_NODE: u8 = 0x0;
 pub const GROUP_CH: u8 = 0x1;
@@ -21,8 +22,13 @@ pub const CTRL_NODE_STATE_GET: u16 = 0x0004;
 pub const CTRL_NODE_STATE_SET: u16 = 0x1004;
 pub const CTRL_NODE_WATCHDOG_GET: u16 = 0x0005;
 pub const CTRL_NODE_WATCHDOG_SET: u16 = 0x1005;
+pub const CTRL_NODE_NET_STATS_GET: u16 = 0x0006;
+pub const CTRL_NODE_NET_STATS_SET: u16 = 0x1006;
 pub const CTRL_CH_STATE_GET: u16 = 0x0101;
 pub const CTRL_CH_STATE_SET: u16 = 0x1101;
+pub const CTRL_CH_FLUSH_SET: u16 = 0x1102;
+pub const CTRL_CH_STATS_GET: u16 = 0x0103;
+pub const CTRL_CH_STATS_SET: u16 = 0x1103;
 pub const CTRL_CFG_SETTING_GET: u16 = 0x0201;
 pub const CTRL_CFG_SETTING_SET: u16 = 0x1201;
 pub const CTRL_CFG_ACTION_SET: u16 = 0x1202;
@@ -36,6 +42,7 @@ pub const ERR_UNSUPPORTED: u8 = 0x03;
 pub const ERR_INVALID_ARG: u8 = 0x04;
 pub const ERR_BUSY_STATE: u8 = 0x05;
 pub const ERR_HW_IO: u8 = 0x06;
+pub const ERR_TIMEOUT: u8 = 0x07;
 pub const ERR_VERIFY_FAIL: u8 = 0x08;
 
 pub const CAP_CFG_SETTING: u16 = 1 << 0;
@@ -63,6 +70,10 @@ pub const CH_STATE_DISABLED: u8 = 0;
 pub const CH_STATE_ENABLED: u8 = 1;
 pub const CH_STATE_LOOPBACK: u8 = 2;
 
+pub const FLUSH_DIR_RX: u8 = 0x01;
+pub const FLUSH_DIR_TX: u8 = 0x02;
+pub const FLUSH_DIR_BOTH: u8 = 0x03;
+
 const PROTO_MAJOR: u8 = 1;
 const PROTO_MINOR: u8 = 0;
 const BOARD_NAME: &[u8] = b"EthBridge-STM32H563";
@@ -81,9 +92,30 @@ const fn parse_u16(s: &str) -> u16 {
     val
 }
 
+const fn parse_hex_u32(s: &str) -> u32 {
+    let bytes = s.as_bytes();
+    let mut val = 0u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let digit = match bytes[i] {
+            b'0'..=b'9' => (bytes[i] - b'0') as u32,
+            b'a'..=b'f' => (bytes[i] - b'a' + 10) as u32,
+            b'A'..=b'F' => (bytes[i] - b'A' + 10) as u32,
+            _ => return 0,
+        };
+        val = (val << 4) | digit;
+        i += 1;
+    }
+    val
+}
+
 const FW_MAJOR: u8 = parse_u16(env!("CARGO_PKG_VERSION_MAJOR")) as u8;
 const FW_MINOR: u8 = parse_u16(env!("CARGO_PKG_VERSION_MINOR")) as u8;
 const FW_PATCH: u16 = parse_u16(env!("CARGO_PKG_VERSION_PATCH"));
+const GIT_HASH: u32 = match option_env!("FW_GIT_HASH") {
+    Some(s) => parse_hex_u32(s),
+    None => 0,
+};
 
 /// 填充 8B 控制子头并按请求源 MAC 原路单播回发（`NoAck` 请求自动静默跳过）
 pub async fn send_reply(
@@ -172,7 +204,7 @@ pub fn encode_node_info(chip_uid: &[u8], out: &mut [u8]) -> usize {
     out[8..20].fill(0);
     let uid_copy = chip_uid.len().min(12);
     out[8..8 + uid_copy].copy_from_slice(&chip_uid[..uid_copy]);
-    out[20..24].fill(0); // git_hash (unknown -> 0)
+    out[20..24].copy_from_slice(&GIT_HASH.to_le_bytes());
     out[24..24 + name_len].copy_from_slice(BOARD_NAME);
 
     24 + name_len

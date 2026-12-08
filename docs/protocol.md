@@ -135,7 +135,7 @@
 | `0x07` | `ERR_TIMEOUT` | 底层外设响应超时 |
 | `0x08` | `ERR_VERIFY_FAIL` | `CFG_BLOCK` 数据 CRC32 校验失败 |
 
-#### 异步事件等级（`EVT` 的 `Status` 字段）
+#### 异步事件等级（`EVT` 的 `Status` 字段，暂未实现）
 
 | 值 | 名称 | 含义 |
 | :---: | :--- | :--- |
@@ -165,7 +165,7 @@
 * `0x0___`：读请求 (`GET`) ➔ `ACK = 0x8___` / `NACK = 0xC___`
 * `0x1___`：写请求 (`SET`) ➔ `ACK = 0x9___` / `NACK = 0xD___`
 * `0x3___`：免应答写请求 (`SET + NoAck`)
-* `0x4___`：节点异步事件 (`EVT`)
+* `0x4___`：节点异步事件 (`EVT`，暂未实现)
 
 ### 4.4 控制字索引总表
 
@@ -197,7 +197,7 @@
 | — | `0x1202` | `CFG_ACTION` | UTF-8 JSON | 执行单次瞬态动作（如 `{"cmd":"bus_recover"}`），`0x9202` 返回结果 JSON |
 | `0x0203` | `0x1203` | `CFG_BLOCK` | 小端二进制 | 地址空间连续字节读写、区间擦除、CRC32 校验（覆盖从片寄存器/PRAM、EEPROM 与固件 OTA） |
 
-#### (4) `EVT` 异步事件（`Role = 01`）
+#### (4) `EVT` 异步事件（`Role = 01`，暂未实现）
 
 | 控制字 | 名称 | `ChId` | 触发条件 |
 | :---: | :--- | :---: | :--- |
@@ -362,7 +362,7 @@
 
 ---
 
-### 4.8 `EVT_*` 载荷格式
+### 4.8 `EVT_*` 载荷格式（暂未实现）
 
 | 控制字 | 名称 | `Body` 布局（小端序） |
 | :---: | :--- | :--- |
@@ -378,11 +378,11 @@
 
 | 外设类别 | 通道名 | 当前状态 | `CFG_SETTING` (JSON) | `CFG_ACTION` (JSON) | `CFG_BLOCK` (Binary) | `EVT_*` |
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- |
-| **RS-485 串口** | `usart1:rs485` / `usart6:rs485`<br>`uart4:rs485` / `uart5:rs485` | **已实现** | 波特率、帧格式、断帧超时、`turnaround_us`、`max_frame_len` | — | — | `EVT_CH_ALERT`（未实现） |
-| **CAN / FDCAN** | `fdcan1:can` / `fdcan2:can` | **已实现** | 仲裁/数据波特率、FD/BRS/TDC、只听/重传、滤波表 | `bus_recover` | — | `EVT_CH_ALERT`（未实现） |
-| **EtherCAT 从片** | `lan9252:ecat` | **未实现** | PDO 映射、同步模式、中断掩码、目标状态 | 硬复位、EEPROM 重载 | 寄存器/PRAM 读写、EEPROM 烧录 | `EVT_CH_ALERT` |
-| **I2S 音频流** | `i2s2:audio` | **未实现** | 采样率、位宽、增益/音量、功放使能策略 | 静音打断、零偏校准 | — | `EVT_CH_WATERMARK` |
-| **板级全局控制** | `ChId = 0xFF` | **部分实现** | `WS2812` 灯效、`EN_PC` 电源策略（未实现） | 电源复位、交换机复位（未实现） | MCU Flash OTA 分片读写（**已实现**） | `EVT_NODE_BOOT`<br>`EVT_NODE_STATE`（未实现） |
+| **RS-485 串口** | `usart1:rs485` / `usart6:rs485`<br>`uart4:rs485` / `uart5:rs485` | **已实现** | 波特率、帧格式、断帧超时、`turnaround_us`、`max_frame_len` | — | — | `EVT_CH_ALERT`（暂未实现） |
+| **CAN / FDCAN** | `fdcan1:can` / `fdcan2:can` | **已实现** | 仲裁/数据波特率、FD/BRS/TDC、只听/重传、滤波表 | `bus_recover` | — | `EVT_CH_ALERT`（暂未实现） |
+| **EtherCAT 从片** | `lan9252:ecat` | **未实现** | PDO 映射、同步模式、中断掩码、目标状态 | 硬复位、EEPROM 重载 | 寄存器/PRAM 读写、EEPROM 烧录 | `EVT_CH_ALERT`（暂未实现） |
+| **I2S 音频流** | `i2s2:audio` | **未实现** | 采样率、位宽、增益/音量、功放使能策略 | 静音打断、零偏校准 | — | `EVT_CH_WATERMARK`（暂未实现） |
+| **板级全局控制** | `ChId = 0xFF` | **部分实现** | `WS2812` 灯效、`EN_PC` 电源策略（未实现） | 电源复位、交换机复位（未实现） | MCU Flash OTA 分片读写（**已实现**） | `EVT_NODE_BOOT`（暂未实现）<br>`EVT_NODE_STATE`（暂未实现） |
 
 > **JSON 配置修改约定**：`CFG_SETTING` 文本不带末尾 `\0`；上位机修改参数时，先通过 `0x0201` 读取当前 JSON，修改对应键值后通过 `0x1201` 写回（或按外设定义仅下发增量键值）。
 

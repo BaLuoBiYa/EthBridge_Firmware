@@ -26,7 +26,10 @@ pub use self::frame::{
     ETHERTYPE_NORMAL, FrameKind, FrameView, MAX_PAYLOAD_LEN, MacAddr, TOTAL_HDR_LEN,
 };
 #[allow(unused_imports)]
-pub use self::runner::{ConfigReceiver, MAX_CHANNELS, Packet, RxReceiver, run};
+pub use self::runner::{
+    ChannelStats, ConfigReceiver, MAX_CHANNELS, NodeNetStats, Packet, RxReceiver, channel_stats,
+    flush_channel, net_stats, reset_channel_stats, reset_net_stats, run,
+};
 use self::runner::{LINK_WATCH, LOCAL_WATCH, PEER_WATCH, enqueue_tx, try_enqueue_tx};
 
 /// 已注册的外设透传端口句柄（轻量 `Copy`，绑定了自动分配的 `ch_id` 与默认优先级）

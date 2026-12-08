@@ -110,33 +110,48 @@ pub const fn is_unicast_mac(mac: MacAddr) -> bool {
     non_zero && (mac[0] & 0x01) == 0
 }
 
+/// 二层帧解码拒绝原因
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Format)]
+pub enum DecodeError {
+    /// 非本机目的 MAC 或非本协议 `EtherType`（静默忽略，不计入错误帧统计）
+    Ignored,
+    /// 发往本机的本协议帧（或不足以太网最小头），但帧头长度或 `PayloadLen` 非法
+    BadFrame,
+}
+
 /// 从网卡 DMA 接收缓冲区解码发往本机的透传帧（按 `EtherType` 区分类型，按 `PayloadLen` 剥离硬件补零）
-pub fn decode<'a>(raw: &'a [u8], local_mac: MacAddr) -> Option<FrameView<'a>> {
-    if raw.len() < TOTAL_HDR_LEN {
-        return None;
+pub fn decode<'a>(raw: &'a [u8], local_mac: MacAddr) -> Result<FrameView<'a>, DecodeError> {
+    if raw.len() < ETH_HDR_LEN {
+        return Err(DecodeError::BadFrame);
     }
 
     let mut dst_mac = [0u8; 6];
     dst_mac.copy_from_slice(&raw[0..6]);
     let is_for_us = dst_mac == local_mac || dst_mac == BROADCAST_MAC || (dst_mac[0] & 0x01) != 0;
     if !is_for_us {
-        return None;
+        return Err(DecodeError::Ignored);
     }
 
     let ethertype = u16::from_be_bytes([raw[12], raw[13]]);
-    let kind = FrameKind::from_ethertype(ethertype)?;
+    let Some(kind) = FrameKind::from_ethertype(ethertype) else {
+        return Err(DecodeError::Ignored);
+    };
+
+    if raw.len() < TOTAL_HDR_LEN {
+        return Err(DecodeError::BadFrame);
+    }
 
     let ch_id = raw[14];
     let payload_len = u16::from_le_bytes([raw[16], raw[17]]) as usize;
     let frame_end = TOTAL_HDR_LEN + payload_len;
     if payload_len > MAX_PAYLOAD_LEN || frame_end > raw.len() {
-        return None;
+        return Err(DecodeError::BadFrame);
     }
 
     let mut src_mac = [0u8; 6];
     src_mac.copy_from_slice(&raw[6..12]);
 
-    Some(FrameView {
+    Ok(FrameView {
         dst_mac,
         src_mac,
         kind,

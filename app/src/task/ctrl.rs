@@ -369,6 +369,22 @@ async fn handle_node_req(
             let n = wdg.cfg.write_body(body_out);
             send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, n).await;
         }
+        CTRL_NODE_NET_STATS_GET => {
+            if !body.is_empty() {
+                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_BAD_FRAME, 0).await;
+                return;
+            }
+            let n = net::net_stats().write_le_bytes(body_out);
+            send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, n).await;
+        }
+        CTRL_NODE_NET_STATS_SET => {
+            if !body.is_empty() {
+                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_BAD_FRAME, 0).await;
+                return;
+            }
+            net::reset_net_stats();
+            send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, 0).await;
+        }
         _ => {
             send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_UNSUPPORTED, 0).await;
         }
@@ -444,6 +460,44 @@ async fn dispatch_packet(
                     };
                     body_out[0..4].copy_from_slice(&[curr, prev, 0, 0]);
                     send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, STATUS_OK, 4).await;
+                }
+                CTRL_CH_FLUSH_SET => {
+                    if body.len() != 4 {
+                        send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_BAD_FRAME, 0)
+                            .await;
+                        return;
+                    }
+                    let dir = body[0];
+                    if dir == 0 || (dir & !FLUSH_DIR_BOTH) != 0 {
+                        send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_INVALID_ARG, 0)
+                            .await;
+                        return;
+                    }
+                    let purged = net::flush_channel(
+                        ch_id,
+                        (dir & FLUSH_DIR_RX) != 0,
+                        (dir & FLUSH_DIR_TX) != 0,
+                    );
+                    body_out[0..4].copy_from_slice(&purged.to_le_bytes());
+                    send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, STATUS_OK, 4).await;
+                }
+                CTRL_CH_STATS_GET => {
+                    if !body.is_empty() {
+                        send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_BAD_FRAME, 0)
+                            .await;
+                        return;
+                    }
+                    let n = net::channel_stats(ch_id).write_le_bytes(body_out);
+                    send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, STATUS_OK, n).await;
+                }
+                CTRL_CH_STATS_SET => {
+                    if !body.is_empty() {
+                        send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_BAD_FRAME, 0)
+                            .await;
+                        return;
+                    }
+                    net::reset_channel_stats(ch_id);
+                    send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, STATUS_OK, 0).await;
                 }
                 _ => {
                     send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_UNSUPPORTED, 0).await;
