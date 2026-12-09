@@ -149,6 +149,35 @@ pub fn feed_iwdg() {
         .write(|w| w.set_key(pac::iwdg::vals::Key::RESET));
 }
 
+/// 配置 Cortex-M33 MPU，将 STM32H5 只读/UID/OTP 区域 (`0x08FFF800..=0x08FFFFFF`) 设为不可缓存。
+///
+/// 启用 ICACHE 后，默认内存映射会将整个 AHB Flash 地址空间视为可缓存，而 STM32H5 的
+/// 只读系统参数区 (UID/OTP/校准数据) 在硬件上不支持缓存访问，直接读取会触发精确 BusFault。
+fn configure_mpu_ro_noncacheable() {
+    use cortex_m::asm::{dsb, isb};
+    use cortex_m::peripheral::MPU;
+
+    // SAFETY: 在 init() 早期单线程上下文调用，仅配置 Region 0 覆盖只读系统参数区并保留 PRIVDEFENA。
+    unsafe {
+        let mpu = &*MPU::PTR;
+        dsb();
+        // 先禁用 MPU
+        mpu.ctrl.write(0);
+        // Attr0 = 0x44: Normal memory, Outer Non-cacheable (0b0100), Inner Non-cacheable (0b0100)
+        let mair0 = (mpu.mair[0].read() & !0xFF) | 0x44;
+        mpu.mair[0].write(mair0);
+        // Region 0: 0x08FFF800..=0x08FFFFFF, All-RO (AP=0b11), Execute-Never (XN=1), Non-shareable
+        mpu.rnr.write(0);
+        mpu.rbar.write(0x08FF_F800 | (0b11 << 1) | 1);
+        // RLAR: Limit 0x08FFFFE0 (覆盖至 0x08FFFFFF), AttrIndx=0, EN=1
+        mpu.rlar.write(0x08FF_FFE0 | 1);
+        // ENABLE (bit 0) | PRIVDEFENA (bit 2): 未命中 Region 0 的特权访问沿用默认内存映射
+        mpu.ctrl.write((1 << 2) | (1 << 0));
+        dsb();
+        isb();
+    }
+}
+
 /// 启用 STM32H5 的 AHB 指令缓存 (ICACHE)，加速内部 Flash 取指。
 fn enable_icache() {
     while pac::ICACHE.sr().read().busyf() {}
@@ -160,6 +189,7 @@ fn enable_icache() {
 /// 初始化板级时钟树与全部外设。
 pub fn init() -> Board {
     let p = embassy_stm32::init(clock_config());
+    configure_mpu_ro_noncacheable();
     enable_icache();
 
     let eth_queue = singleton!(: PacketQueue<8, 8> = PacketQueue::new()).unwrap();
