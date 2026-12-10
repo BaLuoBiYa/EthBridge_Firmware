@@ -2,6 +2,8 @@
 
 基于 **STM32H563RGT6**（Cortex-M33，双 Bank 1 MiB Flash）的工业以太网桥接固件与极简 `SWAP_BANK` A/B 安全启动加载器（Bootloader）。
 
+> 发布与版本说明：[EthBridge Release Wiki](https://wiki.qryy.fun/zh/finished/ethbridge/release)
+
 ## 目录结构
 
 ```text
