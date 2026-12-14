@@ -14,14 +14,14 @@ use embassy_stm32::timer::Channel;
 use embassy_time::Timer;
 use {defmt_rtt as _, panic_probe as _};
 
-use crate::driver::ws2812::{self, Rgb, Ws2812};
+use crate::driver::ws2812::{self, Ws2812};
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     let board = board::init();
     info!("STM32H563RGT6 board initialized!");
 
-    // 启动 WS2812 状态灯任务，并设置初始颜色
+    // 启动 WS2812 状态灯任务（按链路、节点运行态与 OTA 状态自动切换灯效）
     let led = Ws2812::<_, _, _, { ws2812::buf_len(1) }>::new(
         board.ws2812_pwm,
         Channel::Ch1,
@@ -30,7 +30,6 @@ async fn main(spawner: Spawner) {
     );
     spawner.spawn(task::led::led_task(led).unwrap());
     task::led::set_brightness(10);
-    task::led::set_color(Rgb::BLUE);
 
     // 启动二层以太网透传收发、控制面路由与 OTA 升级任务
     spawner.spawn(task::net::net_task(board.eth).unwrap());

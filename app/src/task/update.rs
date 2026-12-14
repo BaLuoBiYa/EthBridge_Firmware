@@ -19,9 +19,12 @@ use embassy_futures::{select::{Either, select}, yield_now};
 use embassy_time::{Duration, Instant, Ticker};
 
 use crate::board::feed_iwdg;
-use crate::driver::{flash::OtaFlash, ws2812::Rgb};
+use crate::driver::flash::OtaFlash;
 use crate::net::{self, CH_SYSTEM, MAX_PAYLOAD_LEN, Packet, proto::*};
-use crate::task::{ctrl::ota_receiver, led};
+use crate::task::{
+    ctrl::ota_receiver,
+    led::{self, OtaLedState},
+};
 
 const BLOCK_HDR_LEN: usize = 12;
 const MAX_BLOCK_DATA: usize = MAX_PAYLOAD_LEN - CTRL_HDR_LEN - BLOCK_HDR_LEN; // 1474
@@ -132,7 +135,7 @@ fn try_confirm_boot(flash: &mut OtaFlash, pending_confirm: &mut bool) {
     match confirm_boot(flash) {
         Ok(_) => {
             *pending_confirm = false;
-            led::set_color(Rgb::BLUE);
+            led::set_ota_state(OtaLedState::None);
             info!(
                 "OTA: trial boot confirmed (active bank={})",
                 PhysBank::active(flash.swapped()) as u8
@@ -192,7 +195,11 @@ async fn handle_cfg_block(
             }
             writer.write(flash, addr, data).map_err(|_| ERR_HW_IO)?;
             *write_blink = !*write_blink;
-            led::set_color(if *write_blink { Rgb::YELLOW } else { Rgb::new(64, 40, 0) });
+            led::set_ota_state(if *write_blink {
+                OtaLedState::WritingBright
+            } else {
+                OtaLedState::WritingDim
+            });
             Ok(BLOCK_HDR_LEN)
         }
         (MODE_ERASE, false) => Err(ERR_UNSUPPORTED),
@@ -203,7 +210,7 @@ async fn handle_cfg_block(
                 return Err(ERR_INVALID_ARG);
             }
             writer.reset();
-            led::set_color(Rgb::YELLOW);
+            led::set_ota_state(OtaLedState::Erasing);
 
             let first_sec = ((APP_SLOT_OFFSET + addr) / SECTOR_SIZE) as u8;
             let last_sec = ((APP_SLOT_OFFSET + end - 1) / SECTOR_SIZE) as u8;
@@ -247,7 +254,7 @@ async fn handle_cfg_block(
                 return Err(ERR_VERIFY_FAIL);
             }
             stage_ota(flash, DEFAULT_MAX_TRIALS).map_err(|_| ERR_HW_IO)?;
-            led::set_color(Rgb::GREEN);
+            led::set_ota_state(OtaLedState::Staged);
             info!(
                 "OTA: image verified & staged (crc=0x{:08x}, trials={})",
                 actual_crc, DEFAULT_MAX_TRIALS
@@ -292,7 +299,7 @@ async fn handle_ota_packet(
         }
         Err(code) => {
             if matches!(code, ERR_VERIFY_FAIL | ERR_HW_IO) {
-                led::set_color(Rgb::RED);
+                led::set_ota_state(OtaLedState::Error);
             }
             send_reply(resp_buf, pkt.src_mac(), CH_SYSTEM, ctrl_word, seq, code, 0).await;
         }
@@ -314,7 +321,7 @@ pub async fn update_task() -> ! {
     let mut link_up_since: Option<Instant> = None;
 
     if pending_confirm {
-        led::set_color(Rgb::CYAN);
+        led::set_ota_state(OtaLedState::PendingTrial);
         info!(
             "OTA: running in PendingTrial (active bank={}), waiting link/cmd to confirm (timeout={}s)",
             PhysBank::active(flash.swapped()) as u8,
@@ -352,11 +359,12 @@ pub async fn update_task() -> ! {
                     }
 
                     if pending_confirm && trial_started.elapsed() >= TRIAL_CONFIRM_TIMEOUT {
-                        led::set_color(Rgb::RED);
+                        led::set_ota_state(OtaLedState::Error);
                         warn!(
                             "OTA: trial confirm timed out after {}s, resetting for fallback",
                             TRIAL_CONFIRM_TIMEOUT.as_secs()
                         );
+                        embassy_time::Timer::after_millis(20).await;
                         SCB::sys_reset();
                     }
                 }

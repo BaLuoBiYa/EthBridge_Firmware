@@ -328,6 +328,10 @@ fn enable_icache() {
 
 /// 初始化板级时钟树与全部外设。
 pub fn init() -> Board {
+    // 兼容旧版 Bootloader（jump_to_app 关闭总中断后未恢复 PRIMASK），确保中断处于使能态
+    unsafe {
+        cortex_m::interrupt::enable();
+    }
     let p = embassy_stm32::init(clock_config());
     configure_mpu_ro_noncacheable();
     enable_icache();

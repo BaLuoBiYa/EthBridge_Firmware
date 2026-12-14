@@ -14,7 +14,7 @@ use embassy_sync::watch::{self, Watch};
 use embassy_time::{Duration, Instant, Timer};
 
 use crate::net::{self, CH_SYSTEM, MAX_CHANNELS, MAX_PAYLOAD_LEN, MacAddr, Packet, proto::*};
-use crate::task::update;
+use crate::task::{led, update};
 
 // =============================================================================
 // 按需外设 CFG 订阅路由表（零闲置 Packet 内存）与 OTA 专用队列
@@ -168,6 +168,7 @@ pub fn set_node_state(target: u8, reason: u8) -> Option<NodeState> {
         s.reason = reason;
         (*s, entered)
     });
+    led::set_node_state(target);
     if entered_safe_stop {
         let next_epoch = SAFE_STOP_WATCH.try_get().unwrap_or(0).wrapping_add(1);
         SAFE_STOP_WATCH.sender().send(next_epoch);
@@ -247,6 +248,7 @@ impl WatchdogState {
     async fn trigger(&self, reason: u8) {
         match self.cfg.on_timeout {
             WDG_ACTION_REBOOT => {
+                led::set_node_state(STATE_REBOOT);
                 warn!("CTRL: watchdog triggered REBOOT (reason={})", reason);
                 Timer::after_millis(20).await;
                 SCB::sys_reset();
@@ -324,6 +326,7 @@ async fn handle_node_req(
                         .await;
                     return;
                 }
+                led::set_node_state(STATE_REBOOT);
                 body_out[0..4].copy_from_slice(&[STATE_REBOOT, current_state(), REASON_HOST_CMD, 0]);
                 send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, 4).await;
                 info!("CTRL: reboot requested by host, resetting...");

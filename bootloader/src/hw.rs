@@ -317,6 +317,7 @@ pub unsafe fn jump_to_app(vtor: u32, msp: u32, reset_handler: u32) -> ! {
             "msr msp, {msp}",
             "dsb",
             "isb",
+            "cpsie i",
             "bx {entry}",
             msp = in(reg) msp,
             entry = in(reg) reset_handler,

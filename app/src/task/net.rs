@@ -2,7 +2,7 @@
 
 use defmt::info;
 
-use crate::{board::EthDevice, net};
+use crate::{board::EthDevice, net, task::led};
 
 #[embassy_executor::task]
 pub async fn net_task(eth: EthDevice) -> ! {
@@ -21,8 +21,10 @@ pub async fn net_status_task() -> ! {
     );
 
     loop {
+        led::set_link_up(false);
         info!("ETH waiting for link up...");
         net::wait_link_up().await;
+        led::set_link_up(true);
         info!("ETH link UP!");
 
         embassy_futures::select::select(
@@ -35,6 +37,7 @@ pub async fn net_status_task() -> ! {
         )
         .await;
 
+        led::set_link_up(false);
         info!("ETH link DOWN!");
     }
 }
