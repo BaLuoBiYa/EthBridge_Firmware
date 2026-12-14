@@ -22,21 +22,17 @@ use embassy_stm32::{
             StandardFilter,
         },
         frame::{FdFrame, Frame, Header},
-        util::calc_can_timings,
     },
-    time::Hertz,
+    pac,
 };
 
-use crate::board::{Fdcan1Hw, Fdcan2Hw};
+use crate::board::{self, Fdcan1Hw, Fdcan2Hw};
 use crate::net::{
     self, FrameKind, Packet,
     json::{JsonCursor, JsonWriter, decode_hex, write_hex_bytes},
     proto::*,
 };
 use crate::task::ctrl::{self, CfgChannel};
-
-/// FDCAN 内核时钟（由 `board::clock_config` 绑定至 25 MHz HSE）
-const FDCAN_KERNEL_CLK: Hertz = Hertz(25_000_000);
 
 const MIN_BITRATE: u32 = 10_000;
 const MAX_BITRATE: u32 = 1_000_000;
@@ -64,6 +60,13 @@ enum CanHw {
 }
 
 impl CanHw {
+    fn regs(&self) -> pac::can::Fdcan {
+        match self {
+            Self::Fdcan1(_) => pac::FDCAN1,
+            Self::Fdcan2(_) => pac::FDCAN2,
+        }
+    }
+
     fn make_configurator(&mut self) -> CanConfigurator<'_> {
         match self {
             Self::Fdcan1(hw) => hw.make_configurator(),
@@ -72,13 +75,21 @@ impl CanHw {
     }
 
     fn start(&mut self, setting: &CanSetting) -> Can<'_> {
+        let regs = self.regs();
         let mut cfg_dev = self.make_configurator();
-        cfg_dev.set_bitrate(setting.bitrate);
-        if setting.fd && setting.brs {
-            cfg_dev.set_fd_data_bitrate(setting.data_bitrate, setting.tdc);
-        }
 
         let mut fd_cfg = cfg_dev.config();
+        let nbtr = board::calc_nominal_bit_timing(setting.bitrate).unwrap();
+        fd_cfg = fd_cfg.set_nominal_bit_timing(nbtr);
+
+        let mut tdco = None;
+        if setting.fd && setting.brs {
+            let (dbtr, calc_tdco) =
+                board::calc_data_bit_timing(setting.data_bitrate, setting.tdc).unwrap();
+            fd_cfg = fd_cfg.set_data_bit_timing(dbtr);
+            tdco = calc_tdco;
+        }
+
         fd_cfg.automatic_retransmit = setting.auto_retransmit;
         fd_cfg.frame_transmit = match (setting.fd, setting.brs) {
             (false, _) => FrameTransmissionConfig::ClassicCanOnly,
@@ -139,7 +150,9 @@ impl CanHw {
         } else {
             OperatingMode::NormalOperationMode
         };
-        cfg_dev.start(mode)
+        let can = cfg_dev.start(mode);
+        board::apply_fdcan_tdc(regs, tdco);
+        can
     }
 }
 
@@ -391,10 +404,10 @@ impl CanSetting {
             return Err(());
         }
 
-        // 预检时钟分频，避免 `CanConfigurator::set_bitrate / set_fd_data_bitrate` 在不可达速率上 panic
-        calc_can_timings(FDCAN_KERNEL_CLK, next.bitrate).map_err(|_| ())?;
+        // 预检时钟分频，避免 `CanHw::start` 在不可达速率上 panic
+        board::calc_nominal_bit_timing(next.bitrate).ok_or(())?;
         if next.fd && next.brs {
-            calc_can_timings(FDCAN_KERNEL_CLK, next.data_bitrate).map_err(|_| ())?;
+            board::calc_data_bit_timing(next.data_bitrate, next.tdc).ok_or(())?;
         }
         Ok(next)
     }

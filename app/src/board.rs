@@ -1,5 +1,7 @@
 //! 板级硬件初始化模块 (MCU: STM32H563RGT6, 参考: PCB.ioc)
 
+use core::num::{NonZeroU8, NonZeroU16};
+
 use cortex_m::singleton;
 use embassy_stm32::{
     Config, Peri, bind_interrupts,
@@ -90,6 +92,144 @@ where
 
 pub type Fdcan1Hw = CanHw<peripherals::FDCAN1, peripherals::PB8, peripherals::PB7>;
 pub type Fdcan2Hw = CanHw<peripherals::FDCAN2, peripherals::PB5, peripherals::PB6>;
+
+/// FDCAN 内核时钟（由 `clock_config` 绑定至 `PLL1_Q = 100 MHz`）
+pub const FDCAN_KERNEL_CLK: Hertz = Hertz(100_000_000);
+
+/// 按 CiA 601-3 / ISO 11898-1 约束计算仲裁段位时序（适配 STM32H5 FDCAN `NBTP` 寄存器范围）
+///
+/// - `bitrate > 500 kbps` 目标采样点 `80.0%`；`<= 500 kbps` 目标采样点 `87.5%`
+/// - 优先最小预分频（1 Mbps 下 `NBRP = 1`，与高速数据段 `DBRP = 1` 对齐以消除 BRS 切换相位抖动）
+pub fn calc_nominal_bit_timing(bitrate: u32) -> Option<can::config::NominalBitTiming> {
+    if bitrate == 0 {
+        return None;
+    }
+    let clk = FDCAN_KERNEL_CLK.0;
+    let sp_target: u32 = if bitrate > 500_000 { 800 } else { 875 };
+
+    // `embassy-stm32` 对 NBTP 字段做掩码 `& 0x1FF / & 0x7F`，安全上界为 511 / 255 / 127
+    let mut best: Option<(u32, u16, u8, u8, u8)> = None;
+    for presc in 1u32..=511 {
+        let Some(denom) = bitrate.checked_mul(presc) else {
+            break;
+        };
+        if clk % denom != 0 {
+            continue;
+        }
+        let tq = clk / denom;
+        if !(5..=160).contains(&tq) {
+            continue;
+        }
+        let seg1 = (tq * sp_target + 500) / 1000 - 1;
+        let seg2 = tq.saturating_sub(1 + seg1);
+        if !(1..=255).contains(&seg1) || !(1..=127).contains(&seg2) {
+            continue;
+        }
+        let sp = (1 + seg1) * 1000 / tq;
+        let err = sp.abs_diff(sp_target);
+        let sjw = seg2.min(127) as u8;
+        let cand = (err, presc as u16, seg1 as u8, seg2 as u8, sjw);
+        if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+            best = Some(cand);
+        }
+    }
+
+    let (_, presc, seg1, seg2, sjw) = best?;
+    Some(can::config::NominalBitTiming {
+        prescaler: NonZeroU16::new(presc)?,
+        seg1: NonZeroU8::new(seg1)?,
+        seg2: NonZeroU8::new(seg2)?,
+        sync_jump_width: NonZeroU8::new(sjw)?,
+    })
+}
+
+/// 按 CiA 601-3 约束计算 CAN-FD 数据段位时序与硬件 TDC 偏移量 `TDCO`（单位 `mtq`）
+///
+/// - 优先 `DBRP <= 2`（STM32H5 FDCAN 硬件要求仅 `DBRP` 为 1 或 2 时支持 TDC）
+/// - `>= 2 Mbps` 目标采样点 `75.0%`；`< 2 Mbps` 目标采样点 `80.0%`
+/// - 返回 `(DataBitTiming, Option<tdco>)`；仅当 `tdc && DBRP <= 2 && tdco <= 127` 时返回 `Some(tdco)`
+pub fn calc_data_bit_timing(
+    data_bitrate: u32,
+    tdc: bool,
+) -> Option<(can::config::DataBitTiming, Option<u8>)> {
+    if data_bitrate == 0 {
+        return None;
+    }
+    let clk = FDCAN_KERNEL_CLK.0;
+    let sp_target: u32 = if data_bitrate >= 2_000_000 { 750 } else { 800 };
+
+    // `embassy-stm32` 对 DBTP 字段做掩码 `& 0x1F / & 0x0F`，安全上界为 31 / 31 / 15 / 15
+    let mut best: Option<(u8, u32, u16, u8, u8, u8)> = None;
+    for presc in 1u32..=31 {
+        let Some(denom) = data_bitrate.checked_mul(presc) else {
+            break;
+        };
+        if clk % denom != 0 {
+            continue;
+        }
+        let tq = clk / denom;
+        if !(5..=47).contains(&tq) {
+            continue;
+        }
+        let seg1 = (tq * sp_target + 500) / 1000 - 1;
+        let seg2 = tq.saturating_sub(1 + seg1);
+        if !(1..=31).contains(&seg1) || !(1..=15).contains(&seg2) {
+            continue;
+        }
+        let sp = (1 + seg1) * 1000 / tq;
+        let err = sp.abs_diff(sp_target);
+        // 满足 STM32H5 RM0481 建议的 DSJW < DTSEG2（当 seg2 == 1 时取 1）
+        let sjw = if seg2 > 1 { (seg2 - 1).min(15) } else { 1 } as u8;
+        let tdc_prio = if presc <= 2 { 0 } else { 1 };
+        let cand = (tdc_prio, err, presc as u16, seg1 as u8, seg2 as u8, sjw);
+        if best.is_none_or(|b| (cand.0, cand.1, cand.2) < (b.0, b.1, b.2)) {
+            best = Some(cand);
+        }
+    }
+
+    let (_, _, presc, seg1, seg2, sjw) = best?;
+    let tdco = (1 + u32::from(seg1)) * u32::from(presc);
+    let tdco_opt = if tdc && presc <= 2 && tdco <= 127 {
+        Some(tdco as u8)
+    } else {
+        None
+    };
+
+    Some((
+        can::config::DataBitTiming {
+            transceiver_delay_compensation: tdco_opt.is_some(),
+            prescaler: NonZeroU16::new(presc)?,
+            seg1: NonZeroU8::new(seg1)?,
+            seg2: NonZeroU8::new(seg2)?,
+            sync_jump_width: NonZeroU8::new(sjw)?,
+        },
+        tdco_opt,
+    ))
+}
+
+/// 补写 STM32H5 FDCAN 硬件 TDC 寄存器（`DBTP.TDC` 与 `TDCR.TDCO/TDCF`）
+///
+/// `embassy-stm32 0.6.0` 的 `set_data_bit_timing` 未写入 `DBTP.TDC` 及 `TDCR`，
+/// 因此需在 `CanConfigurator::start` 退出初始化模式后短暂重入 `INIT+CCE` 补齐。
+pub fn apply_fdcan_tdc(regs: pac::can::Fdcan, tdco: Option<u8>) {
+    let Some(tdco) = tdco else {
+        return;
+    };
+
+    regs.cccr().modify(|w| w.set_init(true));
+    while !regs.cccr().read().init() {}
+    regs.cccr().modify(|w| w.set_cce(true));
+
+    regs.dbtp().modify(|w| w.set_tdc(true));
+    regs.tdcr().write(|w| {
+        w.set_tdco(tdco);
+        w.set_tdcf(0);
+    });
+
+    regs.cccr().modify(|w| w.set_cce(false));
+    regs.cccr().modify(|w| w.set_init(false));
+    while regs.cccr().read().init() {}
+}
 
 // 绑定中断 (包含 EXTI、ETH、FDCAN、USART/UART 及各 GPDMA 通道)
 bind_interrupts!(pub struct Irqs {
@@ -341,13 +481,13 @@ fn clock_config() -> Config {
         mode: HseMode::Oscillator,
     });
 
-    // PLL1: 25 MHz / 2 * 40 = 500 MHz VCO -> PLL1P = 250 MHz (SYSCLK), PLL1Q = 166.67 MHz
+    // PLL1: 25 MHz / 2 * 40 = 500 MHz VCO -> PLL1P = 250 MHz (SYSCLK), PLL1Q = 100 MHz (FDCAN)
     config.rcc.pll1 = Some(Pll {
         source: PllSource::HSE,
         prediv: PllPreDiv::DIV2,
         mul: PllMul::MUL40,
         divp: Some(PllDiv::DIV2),
-        divq: Some(PllDiv::DIV3),
+        divq: Some(PllDiv::DIV5),
         divr: None,
     });
 
@@ -370,7 +510,7 @@ fn clock_config() -> Config {
     config.rcc.apb3_pre = APBPrescaler::DIV1;
 
     // 外设内核时钟多路复用 (Mux)
-    config.rcc.mux.fdcan12sel = mux::Fdcansel::HSE; // 25 MHz
+    config.rcc.mux.fdcan12sel = mux::Fdcansel::PLL1_Q; // 100 MHz (满足 5 Mbps CAN-FD BRS + TDC 精度要求)
     config.rcc.mux.spi2sel = mux::Spi2sel::PLL2_P; // 125 MHz (I2S2)
     config.rcc.mux.octospi1sel = mux::Octospisel::HCLK4; // 250 MHz
     config.rcc.mux.usart1sel = mux::Usart1sel::PCLK2; // 250 MHz

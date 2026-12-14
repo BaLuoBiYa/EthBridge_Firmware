@@ -5,8 +5,17 @@
 
 use defmt::{error, info, warn};
 use embassy_futures::join::join;
-use embassy_stm32::can::{Can, CanConfigurator, Frame, frame::FdFrame};
+use embassy_stm32::{
+    can::{
+        Can, CanConfigurator, Frame,
+        config::FrameTransmissionConfig,
+        frame::{FdFrame, Header},
+    },
+    pac,
+};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
+
+use crate::board;
 
 const TEST_ROUNDS: usize = 200;
 
@@ -84,7 +93,9 @@ async fn test_fd_dir(
         for (i, b) in payload.iter_mut().enumerate() {
             *b = ((round.wrapping_mul(37) ^ i.wrapping_mul(13)) & 0xFF) as u8;
         }
-        let frame = FdFrame::new_standard(std_id, &payload).unwrap();
+        let id = embedded_can::Id::Standard(embedded_can::StandardId::new(std_id).unwrap());
+        let hdr = Header::new_fd(id, payload.len() as u8, false, true);
+        let frame = FdFrame::new(hdr, &payload).unwrap();
 
         let (rx_res, _) = join(
             with_timeout(Duration::from_millis(50), rx_can.read_fd()),
@@ -128,15 +139,24 @@ pub async fn run(mut fdcan1: CanConfigurator<'static>, mut fdcan2: CanConfigurat
     Timer::after_millis(50).await;
 
     // 仲裁段 1 Mbps (经典 CAN 上限), 数据段 5 Mbps (CAN FD + BRS + TDC)
-    fdcan1.set_bitrate(1_000_000);
-    fdcan1.set_fd_data_bitrate(5_000_000, true);
-    fdcan2.set_bitrate(1_000_000);
-    fdcan2.set_fd_data_bitrate(5_000_000, true);
+    let nbtr = board::calc_nominal_bit_timing(1_000_000).unwrap();
+    let (dbtr, tdco) = board::calc_data_bit_timing(5_000_000, true).unwrap();
 
-    info!("CAN upper-limit test start (Arbitration=1Mbps, FD Data=5Mbps)...");
+    for fdcan in [&mut fdcan1, &mut fdcan2] {
+        let cfg = fdcan
+            .config()
+            .set_nominal_bit_timing(nbtr)
+            .set_data_bit_timing(dbtr)
+            .set_frame_transmit(FrameTransmissionConfig::AllowFdCanAndBRS);
+        fdcan.set_config(cfg);
+    }
+
+    info!("CAN upper-limit test start (Arbitration=1Mbps, FD Data=5Mbps, TDC={:?})...", tdco);
 
     let mut can1 = fdcan1.into_normal_mode();
     let mut can2 = fdcan2.into_normal_mode();
+    board::apply_fdcan_tdc(pac::FDCAN1, tdco);
+    board::apply_fdcan_tdc(pac::FDCAN2, tdco);
     Timer::after_millis(10).await;
 
     // 1. 经典 CAN 1 Mbps (8B/帧)

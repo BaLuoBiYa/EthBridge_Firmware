@@ -15,11 +15,11 @@
         "on_timeout": "safe_stop",
         "on_link_down": "immediate"
       },
-      "rs485": [
+      "channels": [
         {
           "channel": "usart1:rs485",
-          "device_path": "/dev/ttyEB0",
-          "alias": "示例RS485节点",
+          "device_path": "/dev/ethbridge/rs485_usart1",
+          "alias": "RS485通道1 (USART1)",
           "state": "enabled",
           "setting": {
             "baud_rate": 9600,
@@ -34,13 +34,59 @@
               "02060000000089f9"
             ]
           }
-        }
-      ],
-      "can": [
+        },
+        {
+          "channel": "usart6:rs485",
+          "device_path": "/dev/ethbridge/rs485_usart6",
+          "alias": "RS485通道2 (USART6)",
+          "state": "enabled",
+          "setting": {
+            "baud_rate": 115200,
+            "data_bits": 8,
+            "parity": "none",
+            "stop_bits": 1,
+            "idle_timeout_us": 20000,
+            "turnaround_us": 200,
+            "max_frame_len": 1024,
+            "safe_stop_seq": []
+          }
+        },
+        {
+          "channel": "uart4:rs485",
+          "device_path": "/dev/ethbridge/rs485_uart4",
+          "alias": "RS485通道3 (UART4)",
+          "state": "enabled",
+          "setting": {
+            "baud_rate": 115200,
+            "data_bits": 8,
+            "parity": "none",
+            "stop_bits": 1,
+            "idle_timeout_us": 20000,
+            "turnaround_us": 200,
+            "max_frame_len": 1024,
+            "safe_stop_seq": []
+          }
+        },
+        {
+          "channel": "uart5:rs485",
+          "device_path": "/dev/ethbridge/rs485_uart5",
+          "alias": "RS485通道4 (UART5)",
+          "state": "enabled",
+          "setting": {
+            "baud_rate": 115200,
+            "data_bits": 8,
+            "parity": "none",
+            "stop_bits": 1,
+            "idle_timeout_us": 20000,
+            "turnaround_us": 200,
+            "max_frame_len": 1024,
+            "safe_stop_seq": []
+          }
+        },
         {
           "channel": "fdcan1:can",
           "can_ifname": "vcan0",
-          "alias": "示例CAN通道",
+          "alias": "CAN通道1 (FDCAN1)",
           "state": "enabled",
           "setting": {
             "bitrate": 1000000,
@@ -73,6 +119,23 @@
                 "data": "000000000000000000000000"
               }
             ]
+          }
+        },
+        {
+          "channel": "fdcan2:can",
+          "can_ifname": "vcan1",
+          "alias": "CAN通道2 (FDCAN2)",
+          "state": "enabled",
+          "setting": {
+            "bitrate": 1000000,
+            "fd": false,
+            "brs": false,
+            "data_bitrate": 5000000,
+            "tdc": true,
+            "listen_only": false,
+            "auto_retransmit": true,
+            "filters": [],
+            "safe_stop_seq": []
           }
         }
       ]
