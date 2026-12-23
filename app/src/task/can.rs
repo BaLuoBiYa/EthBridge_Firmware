@@ -54,12 +54,12 @@ const FLAG_BRS: u8 = 1 << 3;
 static CFG_CH_FDCAN1: CfgChannel = CfgChannel::new();
 static CFG_CH_FDCAN2: CfgChannel = CfgChannel::new();
 
-enum CanHw {
+enum CanPort {
     Fdcan1(Fdcan1Hw),
     Fdcan2(Fdcan2Hw),
 }
 
-impl CanHw {
+impl CanPort {
     fn regs(&self) -> pac::can::Fdcan {
         match self {
             Self::Fdcan1(_) => pac::FDCAN1,
@@ -404,7 +404,7 @@ impl CanSetting {
             return Err(());
         }
 
-        // 预检时钟分频，避免 `CanHw::start` 在不可达速率上 panic
+        // 预检时钟分频，避免 `CanPort::start` 在不可达速率上 panic
         board::calc_nominal_bit_timing(next.bitrate).ok_or(())?;
         if next.fd && next.brs {
             board::calc_data_bit_timing(next.data_bitrate, next.tdc).ok_or(())?;
@@ -662,7 +662,7 @@ async fn send_safe_stop_seq(name: &'static str, can: &mut Can<'_>, setting: &Can
 #[embassy_executor::task(pool_size = 2)]
 async fn can_port_task(
     name: &'static str,
-    mut hw: CanHw,
+    mut hw: CanPort,
     cfg_ch: &'static CfgChannel,
 ) -> ! {
     let port = net::register(FrameKind::Normal, name);
@@ -736,7 +736,7 @@ async fn can_port_task(
 /// 启动板载 2 路 FDCAN 通道任务 (`fdcan1 / fdcan2`)
 pub fn spawn_all(spawner: embassy_executor::Spawner, fdcan1: Fdcan1Hw, fdcan2: Fdcan2Hw) {
     spawner
-        .spawn(can_port_task("fdcan1:can", CanHw::Fdcan1(fdcan1), &CFG_CH_FDCAN1).unwrap());
+        .spawn(can_port_task("fdcan1:can", CanPort::Fdcan1(fdcan1), &CFG_CH_FDCAN1).unwrap());
     spawner
-        .spawn(can_port_task("fdcan2:can", CanHw::Fdcan2(fdcan2), &CFG_CH_FDCAN2).unwrap());
+        .spawn(can_port_task("fdcan2:can", CanPort::Fdcan2(fdcan2), &CFG_CH_FDCAN2).unwrap());
 }

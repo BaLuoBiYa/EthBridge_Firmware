@@ -50,8 +50,8 @@ pub fn unique_mac_addr() -> [u8; 6] {
 pub type EthDevice =
     Ethernet<'static, peripherals::ETH, GenericPhy<Sma<'static, peripherals::ETH_SMA>>>;
 
-/// FDCAN 硬件资源句柄（支持运行期按需重建 `CanConfigurator` 完成热重配与 Bus-Off 恢复）
-pub struct CanHw<
+/// FDCAN 原始外设与引脚句柄（保留 `Peri` 以便运行期通过 `CanConfigurator` 重建完成热重配与 Bus-Off 恢复）
+pub struct CanPins<
     T: embassy_stm32::PeripheralType + 'static,
     RX: embassy_stm32::PeripheralType + 'static,
     TX: embassy_stm32::PeripheralType + 'static,
@@ -65,7 +65,7 @@ impl<
     T: embassy_stm32::PeripheralType + 'static,
     RX: embassy_stm32::PeripheralType + 'static,
     TX: embassy_stm32::PeripheralType + 'static,
-> CanHw<T, RX, TX>
+> CanPins<T, RX, TX>
 where
     T: can::Instance,
     RX: can::RxPin<T>,
@@ -83,8 +83,8 @@ where
     }
 }
 
-pub type Fdcan1Hw = CanHw<peripherals::FDCAN1, peripherals::PB8, peripherals::PB7>;
-pub type Fdcan2Hw = CanHw<peripherals::FDCAN2, peripherals::PB5, peripherals::PB6>;
+pub type Fdcan1Hw = CanPins<peripherals::FDCAN1, peripherals::PB8, peripherals::PB7>;
+pub type Fdcan2Hw = CanPins<peripherals::FDCAN2, peripherals::PB5, peripherals::PB6>;
 
 /// FDCAN 内核时钟（由 `clock_config` 绑定至 `PLL1_Q = 100 MHz`）
 pub const FDCAN_KERNEL_CLK: Hertz = Hertz(100_000_000);
@@ -323,7 +323,7 @@ fn enable_icache() {
 
 /// 初始化板级时钟树与全部外设。
 pub fn init() -> Board {
-    // 兼容旧版 Bootloader（jump_to_app 关闭总中断后未恢复 PRIMASK），确保中断处于使能态
+    // 确保中断启用
     unsafe {
         cortex_m::interrupt::enable();
     }
