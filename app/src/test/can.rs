@@ -7,7 +7,7 @@ use defmt::{error, info, warn};
 use embassy_futures::join::join;
 use embassy_stm32::{
     can::{
-        Can, CanConfigurator, Frame,
+        Can, Frame,
         config::FrameTransmissionConfig,
         frame::{FdFrame, Header},
     },
@@ -15,14 +15,14 @@ use embassy_stm32::{
 };
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 
-use crate::board;
+use crate::board::{self, Fdcan1Hw, Fdcan2Hw};
 
 const TEST_ROUNDS: usize = 200;
 
 async fn test_classic_dir(
     label: &str,
-    tx_can: &mut Can<'static>,
-    rx_can: &mut Can<'static>,
+    tx_can: &mut Can<'_>,
+    rx_can: &mut Can<'_>,
     base_id: u16,
 ) -> (usize, usize, usize) {
     let mut ok = 0usize;
@@ -78,8 +78,8 @@ async fn test_classic_dir(
 
 async fn test_fd_dir(
     label: &str,
-    tx_can: &mut Can<'static>,
-    rx_can: &mut Can<'static>,
+    tx_can: &mut Can<'_>,
+    rx_can: &mut Can<'_>,
     base_id: u16,
 ) -> (usize, usize, usize) {
     let mut ok = 0usize;
@@ -135,8 +135,12 @@ async fn test_fd_dir(
     (ok, timeouts, errors)
 }
 
-pub async fn run(mut fdcan1: CanConfigurator<'static>, mut fdcan2: CanConfigurator<'static>) {
+#[embassy_executor::task]
+pub async fn task(mut fdcan1: Fdcan1Hw, mut fdcan2: Fdcan2Hw) {
     Timer::after_millis(50).await;
+
+    let mut fdcan1 = fdcan1.make_configurator();
+    let mut fdcan2 = fdcan2.make_configurator();
 
     // 仲裁段 1 Mbps (经典 CAN 上限), 数据段 5 Mbps (CAN FD + BRS + TDC)
     let nbtr = board::calc_nominal_bit_timing(1_000_000).unwrap();

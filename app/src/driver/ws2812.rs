@@ -94,11 +94,6 @@ where
         self.brightness = percent.min(100);
     }
 
-    /// 获取当前全局亮度百分比 (`0..=100`)
-    pub fn brightness(&self) -> u8 {
-        self.brightness
-    }
-
     /// 写入一组 LED 颜色并异步等待 DMA 发送完成（含末尾复位信号）
     pub async fn write(&mut self, colors: &[Rgb]) {
         let max_leds = BUF_LEN.saturating_sub(RESET_SLOTS) / 24;

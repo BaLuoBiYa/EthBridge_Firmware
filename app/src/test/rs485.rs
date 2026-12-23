@@ -240,7 +240,8 @@ async fn sweep_and_stress_pair(
     }
 }
 
-pub async fn run(
+#[embassy_executor::task]
+pub async fn task(
     mut usart1: Uart<'static, Async>,
     mut usart6: Uart<'static, Async>,
     mut uart4: Uart<'static, Async>,

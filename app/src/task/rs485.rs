@@ -254,66 +254,51 @@ fn apply_uart_config(
 
 async fn handle_cfg_pkt(
     name: &'static str,
-    ch_id: u8,
     uart: &mut Uart<'static, Async>,
     setting: &mut Rs485Setting,
     resp_buf: &mut [u8],
     pkt: Packet,
 ) {
-    let payload = pkt.payload();
-    if payload.len() < CTRL_HDR_LEN {
+    let Some((hdr, body)) = CtrlHdr::parse(&pkt) else {
         return;
-    }
-    let ctrl_word = u16::from_le_bytes([payload[0], payload[1]]);
-    let seq = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-    let src_mac = pkt.src_mac();
-    let body = &payload[CTRL_HDR_LEN..];
+    };
+    let body_out = &mut resp_buf[CTRL_HDR_LEN..];
 
-    match ctrl_word & !FLAG_NO_ACK {
+    let res = match hdr.cmd() {
         CTRL_CFG_SETTING_GET => {
             if !body.is_empty() {
-                send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_BAD_FRAME, 0).await;
-                return;
+                Err(ERR_BAD_FRAME)
+            } else {
+                setting.write_json(body_out).ok_or(ERR_HW_IO)
             }
-            let Some(n) = setting.write_json(&mut resp_buf[CTRL_HDR_LEN..]) else {
-                send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_HW_IO, 0).await;
-                return;
-            };
-            send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, STATUS_OK, n).await;
         }
-        CTRL_CFG_SETTING_SET => {
-            let Ok(next) = setting.apply_json(body) else {
-                send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_INVALID_ARG, 0).await;
-                return;
-            };
-            let hal_cfg = next.to_usart_config();
-            if apply_uart_config(uart, &hal_cfg).is_err() {
-                let _ = apply_uart_config(uart, &setting.to_usart_config());
-                send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_INVALID_ARG, 0).await;
-                return;
+        CTRL_CFG_SETTING_SET => match setting.apply_json(body) {
+            Ok(next) => {
+                if apply_uart_config(uart, &next.to_usart_config()).is_err() {
+                    let _ = apply_uart_config(uart, &setting.to_usart_config());
+                    Err(ERR_INVALID_ARG)
+                } else {
+                    *setting = next;
+                    info!(
+                        "RS485 [{}] cfg updated: baud={} {}{}{} idle={}us turn={}us max={}",
+                        name,
+                        setting.baud_rate,
+                        setting.data_bits,
+                        setting.parity.as_str(),
+                        setting.stop_bits,
+                        setting.idle_timeout_us,
+                        setting.turnaround_us,
+                        setting.max_frame_len
+                    );
+                    setting.write_json(body_out).ok_or(ERR_HW_IO)
+                }
             }
-            *setting = next;
-            info!(
-                "RS485 [{}] cfg updated: baud={} {}{}{} idle={}us turn={}us max={}",
-                name,
-                setting.baud_rate,
-                setting.data_bits,
-                setting.parity.as_str(),
-                setting.stop_bits,
-                setting.idle_timeout_us,
-                setting.turnaround_us,
-                setting.max_frame_len
-            );
-            let Some(n) = setting.write_json(&mut resp_buf[CTRL_HDR_LEN..]) else {
-                send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_HW_IO, 0).await;
-                return;
-            };
-            send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, STATUS_OK, n).await;
-        }
-        _ => {
-            send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_UNSUPPORTED, 0).await;
-        }
-    }
+            Err(()) => Err(ERR_INVALID_ARG),
+        },
+        _ => Err(ERR_UNSUPPORTED),
+    };
+
+    hdr.reply(resp_buf, res).await;
 }
 
 async fn send_safe_stop_seq(
@@ -372,8 +357,7 @@ async fn rs485_port_task(
                 }
             }
             Either4::Second(cfg_pkt) => {
-                handle_cfg_pkt(name, port.id(), &mut uart, &mut setting, &mut resp_buf, cfg_pkt)
-                    .await;
+                handle_cfg_pkt(name, &mut uart, &mut setting, &mut resp_buf, cfg_pkt).await;
             }
             Either4::Third(data_pkt) => {
                 let data = data_pkt.payload();

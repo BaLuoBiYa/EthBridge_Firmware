@@ -99,6 +99,11 @@ dependencies = [
 [[package]]
 name = "boot-meta"
 version = "0.1.0"
+dependencies = [
+ "cortex-m",
+ "cortex-m-rt",
+ "stm32-metapac",
+]
 
 [[package]]
 name = "bootloader"

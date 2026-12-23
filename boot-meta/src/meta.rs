@@ -212,6 +212,19 @@ pub enum BootAction {
     WaitProgram,
 }
 
+fn jump_or_swap(
+    target_bank: PhysBank,
+    curr_bank: PhysBank,
+    image: ValidatedImage,
+    is_trial: bool,
+) -> BootAction {
+    if target_bank == curr_bank {
+        BootAction::JumpActive { is_trial, image }
+    } else {
+        BootAction::SwapBankAndReset { target_bank }
+    }
+}
+
 /// 核心 A/B 启动裁决与自动回退状态机
 pub fn decide_boot<F: BootFlash>(flash: &mut F) -> BootAction {
     let swapped = flash.swapped();
@@ -245,28 +258,12 @@ pub fn decide_boot<F: BootFlash>(flash: &mut F) -> BootAction {
             validate_slot_image(flash, fallback_bank.cpu_addr(APP_SLOT_OFFSET, swapped))
         {
             let _ = save_meta(flash, fallback_bank, None, SlotState::Confirmed, 0);
-            return if fallback_bank == curr_bank {
-                BootAction::JumpActive {
-                    is_trial: false,
-                    image: fb_img,
-                }
-            } else {
-                BootAction::SwapBankAndReset {
-                    target_bank: fallback_bank,
-                }
-            };
+            return jump_or_swap(fallback_bank, curr_bank, fb_img, false);
         }
         if let Some(tgt_img) =
             validate_slot_image(flash, target_bank.cpu_addr(APP_SLOT_OFFSET, swapped))
         {
-            return if target_bank == curr_bank {
-                BootAction::JumpActive {
-                    is_trial: false,
-                    image: tgt_img,
-                }
-            } else {
-                BootAction::SwapBankAndReset { target_bank }
-            };
+            return jump_or_swap(target_bank, curr_bank, tgt_img, false);
         }
         return BootAction::WaitProgram;
     }
@@ -302,16 +299,7 @@ pub fn decide_boot<F: BootFlash>(flash: &mut F) -> BootAction {
         validate_slot_image(flash, fallback_bank.cpu_addr(APP_SLOT_OFFSET, swapped))
     {
         let _ = save_meta(flash, fallback_bank, None, SlotState::Confirmed, 0);
-        return if fallback_bank == curr_bank {
-            BootAction::JumpActive {
-                is_trial: false,
-                image: fb_img,
-            }
-        } else {
-            BootAction::SwapBankAndReset {
-                target_bank: fallback_bank,
-            }
-        };
+        return jump_or_swap(fallback_bank, curr_bank, fb_img, false);
     }
 
     BootAction::WaitProgram

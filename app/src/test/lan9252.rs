@@ -8,7 +8,8 @@ use crate::{
     ethercat::{EscBus, regs as esc},
 };
 
-pub async fn run(octospi1: Ospi<'static, OCTOSPI1, Blocking>, cat_nrst: Output<'static>) {
+#[embassy_executor::task]
+pub async fn task(octospi1: Ospi<'static, OCTOSPI1, Blocking>, cat_nrst: Output<'static>) {
     let mut lan9252 = Lan9252::new(octospi1, cat_nrst);
     if let Err(e) = self_test(&mut lan9252).await {
         error!("LAN9252 self-test failed: {:?}", e);

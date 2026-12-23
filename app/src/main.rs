@@ -48,7 +48,16 @@ async fn main(spawner: Spawner) {
     en_pc.set_low();
 
     // 按需启动板级硬件自检/压测任务 (由 Cargo features 控制)
-    test::spawn_tests!(spawner, board);
+    #[cfg(feature = "net-bench")]
+    test::net_bench::spawn(spawner);
+    #[cfg(feature = "lan9252-test")]
+    spawner.spawn(test::lan9252::task(board.octospi1, board.cat_nrst).unwrap());
+    #[cfg(feature = "rs485-test")]
+    spawner.spawn(
+        test::rs485::task(board.usart1, board.usart6, board.uart4, board.uart5).unwrap(),
+    );
+    #[cfg(feature = "can-test")]
+    spawner.spawn(test::can::task(board.fdcan1, board.fdcan2).unwrap());
 
     loop {
         info!("heartbeat");

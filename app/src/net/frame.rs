@@ -85,14 +85,6 @@ pub struct ChannelDesc {
     pub name: &'static str,
 }
 
-impl ChannelDesc {
-    /// 拆分 `"<name>:<type>"`，例如 `"usart1:rs485"` -> `Some(("usart1", "rs485"))`
-    #[inline]
-    pub fn name_parts(&self) -> Option<(&'static str, &'static str)> {
-        self.name.split_once(':')
-    }
-}
-
 /// 解析后的二层帧零拷贝视图
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameView<'a> {

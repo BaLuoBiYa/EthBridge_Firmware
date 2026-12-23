@@ -3,4 +3,10 @@ name = "boot-meta"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+h5-flash = ["dep:cortex-m", "dep:cortex-m-rt", "dep:stm32-metapac"]
+
 [dependencies]
+cortex-m = { workspace = true, optional = true }
+cortex-m-rt = { workspace = true, optional = true }
+stm32-metapac = { workspace = true, optional = true }

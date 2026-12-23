@@ -558,86 +558,57 @@ async fn send_wire_to_can(can: &mut Can<'_>, setting: &CanSetting, raw: &[u8]) -
 /// 处理发往本 CAN 通道的 `CFG_*` 帧，返回是否需要重建 FDCAN 外设实例
 async fn handle_cfg_pkt(
     name: &'static str,
-    ch_id: u8,
     setting: &mut CanSetting,
     resp_buf: &mut [u8],
     pkt: Packet,
 ) -> bool {
-    let payload = pkt.payload();
-    if payload.len() < CTRL_HDR_LEN {
+    let Some((hdr, body)) = CtrlHdr::parse(&pkt) else {
         return false;
-    }
-    let ctrl_word = u16::from_le_bytes([payload[0], payload[1]]);
-    let seq = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-    let src_mac = pkt.src_mac();
-    let body = &payload[CTRL_HDR_LEN..];
+    };
+    let body_out = &mut resp_buf[CTRL_HDR_LEN..];
+    let mut need_restart = false;
 
-    match ctrl_word & !FLAG_NO_ACK {
+    let res = match hdr.cmd() {
         CTRL_CFG_SETTING_GET => {
             if !body.is_empty() {
-                send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_BAD_FRAME, 0).await;
-                return false;
+                Err(ERR_BAD_FRAME)
+            } else {
+                setting.write_json(body_out).ok_or(ERR_HW_IO)
             }
-            let Some(n) = setting.write_json(&mut resp_buf[CTRL_HDR_LEN..]) else {
-                send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_HW_IO, 0).await;
-                return false;
-            };
-            send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, STATUS_OK, n).await;
-            false
         }
-        CTRL_CFG_SETTING_SET => {
-            let Ok(next) = setting.apply_json(body) else {
-                send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_INVALID_ARG, 0).await;
-                return false;
-            };
-            *setting = next;
-            info!(
-                "CAN [{}] cfg updated: bitrate={} fd={} brs={} data={} filters={}",
-                name,
-                setting.bitrate,
-                setting.fd,
-                setting.brs,
-                setting.data_bitrate,
-                setting.filter_count
-            );
-            let Some(n) = setting.write_json(&mut resp_buf[CTRL_HDR_LEN..]) else {
-                send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_HW_IO, 0).await;
-                return true;
-            };
-            send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, STATUS_OK, n).await;
-            true
-        }
+        CTRL_CFG_SETTING_SET => match setting.apply_json(body) {
+            Ok(next) => {
+                *setting = next;
+                need_restart = true;
+                info!(
+                    "CAN [{}] cfg updated: bitrate={} fd={} brs={} data={} filters={}",
+                    name,
+                    setting.bitrate,
+                    setting.fd,
+                    setting.brs,
+                    setting.data_bitrate,
+                    setting.filter_count
+                );
+                setting.write_json(body_out).ok_or(ERR_HW_IO)
+            }
+            Err(()) => Err(ERR_INVALID_ARG),
+        },
         CTRL_CFG_ACTION_SET => match parse_action_cmd(body) {
             Ok("bus_recover") => {
                 info!("CAN [{}] bus_recover requested", name);
                 let ok_json = b"{\"ok\":true}";
-                resp_buf[CTRL_HDR_LEN..CTRL_HDR_LEN + ok_json.len()].copy_from_slice(ok_json);
-                send_reply(
-                    resp_buf,
-                    src_mac,
-                    ch_id,
-                    ctrl_word,
-                    seq,
-                    STATUS_OK,
-                    ok_json.len(),
-                )
-                .await;
-                true
+                body_out[..ok_json.len()].copy_from_slice(ok_json);
+                need_restart = true;
+                Ok(ok_json.len())
             }
-            Ok(_) => {
-                send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_UNSUPPORTED, 0).await;
-                false
-            }
-            Err(()) => {
-                send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_INVALID_ARG, 0).await;
-                false
-            }
+            Ok(_) => Err(ERR_UNSUPPORTED),
+            Err(()) => Err(ERR_INVALID_ARG),
         },
-        _ => {
-            send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_UNSUPPORTED, 0).await;
-            false
-        }
-    }
+        _ => Err(ERR_UNSUPPORTED),
+    };
+
+    hdr.reply(resp_buf, res).await;
+    need_restart
 }
 
 async fn read_can_wire(can: &mut Can<'_>, fd_mode: bool, out: &mut [u8]) -> Result<usize, ()> {
@@ -723,7 +694,7 @@ async fn can_port_task(
                     }
                 }
                 Either4::Second(cfg_pkt) => {
-                    if handle_cfg_pkt(name, port.id(), &mut setting, &mut resp_buf, cfg_pkt).await {
+                    if handle_cfg_pkt(name, &mut setting, &mut resp_buf, cfg_pkt).await {
                         // 退出内层循环以释放 `can`，在外层按新配置重新初始化 FDCAN
                         break;
                     }

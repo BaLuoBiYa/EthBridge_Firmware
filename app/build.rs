@@ -4,7 +4,7 @@ use std::{
     process::Command,
 };
 
-fn emit_git_hash() {
+fn emit_version_file(out_dir: &Path) {
     let git_dir = Path::new("../.git");
     let head_path = git_dir.join("HEAD");
     if head_path.exists() {
@@ -23,17 +23,23 @@ fn emit_git_hash() {
         }
     }
 
-    let hash = Command::new("git")
+    let git_hash = Command::new("git")
         .args(["rev-parse", "--short=8", "HEAD"])
         .output()
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .unwrap_or_default();
+        .and_then(|s| u32::from_str_radix(s.trim(), 16).ok())
+        .unwrap_or(0);
 
-    println!("cargo:rustc-env=FW_GIT_HASH={hash}");
+    let major: u8 = env::var("CARGO_PKG_VERSION_MAJOR").unwrap().parse().unwrap();
+    let minor: u8 = env::var("CARGO_PKG_VERSION_MINOR").unwrap().parse().unwrap();
+    let patch: u16 = env::var("CARGO_PKG_VERSION_PATCH").unwrap().parse().unwrap();
+
+    let code = format!(
+        "const FW_MAJOR: u8 = {major};\nconst FW_MINOR: u8 = {minor};\nconst FW_PATCH: u16 = {patch};\nconst GIT_HASH: u32 = {git_hash:#010x};\n"
+    );
+    fs::write(out_dir.join("version.rs"), code).expect("failed to write version.rs");
 }
 
 fn main() {
@@ -59,10 +65,11 @@ MEMORY
     };
 
     fs::write(out_dir.join("memory.x"), memory_x).expect("failed to write memory.x");
-    emit_git_hash();
+    emit_version_file(&out_dir);
 
     println!("cargo:rustc-link-search={}", out_dir.display());
     println!("cargo:rustc-link-arg-bins=-Tlink.x");
     println!("cargo:rustc-link-arg-bins=-Tdefmt.x");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
 }

@@ -20,7 +20,7 @@ use embassy_time::{Duration, Instant, Ticker};
 
 use crate::board::feed_iwdg;
 use crate::driver::flash::OtaFlash;
-use crate::net::{self, CH_SYSTEM, MAX_PAYLOAD_LEN, Packet, proto::*};
+use crate::net::{self, MAX_PAYLOAD_LEN, Packet, proto::*};
 use crate::task::{
     ctrl::ota_receiver,
     led::{self, OtaLedState},
@@ -273,37 +273,26 @@ async fn handle_ota_packet(
     resp_buf: &mut [u8; MAX_PAYLOAD_LEN],
     pkt: Packet,
 ) {
-    let payload = pkt.payload();
-    if payload.len() < CTRL_HDR_LEN {
+    let Some((hdr, body)) = CtrlHdr::parse(&pkt) else {
         return;
-    }
-
-    let ctrl_word = u16::from_le_bytes([payload[0], payload[1]]);
-    let seq = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-    let is_write = (ctrl_word & !FLAG_NO_ACK) == CTRL_CFG_BLOCK_SET;
+    };
+    let is_write = hdr.cmd() == CTRL_CFG_BLOCK_SET;
 
     try_confirm_boot(flash, pending_confirm);
 
-    match handle_cfg_block(
+    let res = handle_cfg_block(
         flash,
         writer,
         write_blink,
         is_write,
-        &payload[CTRL_HDR_LEN..],
+        body,
         &mut resp_buf[CTRL_HDR_LEN..],
     )
-    .await
-    {
-        Ok(n) => {
-            send_reply(resp_buf, pkt.src_mac(), CH_SYSTEM, ctrl_word, seq, STATUS_OK, n).await;
-        }
-        Err(code) => {
-            if matches!(code, ERR_VERIFY_FAIL | ERR_HW_IO) {
-                led::set_ota_state(OtaLedState::Error);
-            }
-            send_reply(resp_buf, pkt.src_mac(), CH_SYSTEM, ctrl_word, seq, code, 0).await;
-        }
+    .await;
+    if let Err(ERR_VERIFY_FAIL | ERR_HW_IO) = res {
+        led::set_ota_state(OtaLedState::Error);
     }
+    hdr.reply(resp_buf, res).await;
 }
 
 /// OTA 固件升级与试运行守护任务

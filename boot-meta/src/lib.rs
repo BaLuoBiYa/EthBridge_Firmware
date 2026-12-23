@@ -3,6 +3,8 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod crc32;
+#[cfg(feature = "h5-flash")]
+pub mod h5_flash;
 pub mod image;
 pub mod layout;
 pub mod meta;

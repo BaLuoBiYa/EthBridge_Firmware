@@ -1,4 +1,4 @@
-//! 二层以太网收发调度任务：O(1) 通道索引分发 + 双优先级发送 + 自动通道发现应答
+//! 二层以太网收发调度任务：按通道 ID 分发与双优先级发送
 
 use core::{cell::RefCell, future::poll_fn, pin::pin, task::Poll};
 
@@ -73,28 +73,10 @@ impl Packet {
         self.peer_mac
     }
 
-    /// 帧分类 (`HighPrio` / `Normal` / `Config`)
-    #[inline]
-    pub const fn kind(&self) -> FrameKind {
-        self.kind
-    }
-
-    /// 对应的以太网 `EtherType` (`0x88B5` / `0x88B6` / `0x88B7`)
-    #[inline]
-    pub const fn ethertype(&self) -> u16 {
-        self.kind.ethertype()
-    }
-
     /// 1 字节通道 ID (`0..MAX_CHANNELS` 或 `CH_SYSTEM`)
     #[inline]
     pub const fn ch_id(&self) -> u8 {
         self.ch_id
-    }
-
-    /// 查询该 `ch_id` 对应的注册名称（如 `"usart1:rs485"`）
-    #[inline]
-    pub fn channel_name(&self) -> Option<&'static str> {
-        channel_desc(self.ch_id).map(|d| d.name)
     }
 
     /// 有效载荷切片（4 字节对齐）
@@ -238,6 +220,11 @@ impl StatsStore {
 static STATS: Mutex<CriticalSectionRawMutex, RefCell<StatsStore>> =
     Mutex::new(RefCell::new(StatsStore::new()));
 
+#[inline]
+fn with_stats(f: impl FnOnce(&mut StatsStore)) {
+    STATS.lock(|cell| f(&mut cell.borrow_mut()));
+}
+
 /// 读取三平面全局收发统计快照
 pub fn net_stats() -> NodeNetStats {
     STATS.lock(|cell| cell.borrow().net)
@@ -245,7 +232,7 @@ pub fn net_stats() -> NodeNetStats {
 
 /// 清零三平面全局收发统计
 pub fn reset_net_stats() {
-    STATS.lock(|cell| cell.borrow_mut().net = NodeNetStats::new());
+    with_stats(|st| st.net = NodeNetStats::new());
 }
 
 /// 读取指定通道传输层收发统计快照
@@ -261,7 +248,7 @@ pub fn channel_stats(ch_id: u8) -> ChannelStats {
 pub fn reset_channel_stats(ch_id: u8) {
     let idx = usize::from(ch_id);
     if idx < MAX_CHANNELS {
-        STATS.lock(|cell| cell.borrow_mut().ch[idx] = ChannelStats::new());
+        with_stats(|st| st.ch[idx] = ChannelStats::new());
     }
 }
 
@@ -290,7 +277,7 @@ pub fn flush_channel(ch_id: u8, flush_rx: bool, flush_tx: bool) -> u32 {
     if idx >= MAX_CHANNELS {
         return 0;
     }
-    STATS.lock(|_| {
+    cortex_m::interrupt::free(|_| {
         let mut purged = 0u32;
         if flush_rx {
             while RX_CHANNELS[idx].try_receive().is_ok() {
@@ -386,8 +373,7 @@ pub(super) fn try_enqueue_tx(
     if ok {
         TX_WAKER.wake();
     } else {
-        STATS.lock(|cell| {
-            let mut st = cell.borrow_mut();
+        with_stats(|st| {
             st.net.tx_drop_cnt = st.net.tx_drop_cnt.wrapping_add(1);
             let idx = usize::from(ch_id);
             if kind != FrameKind::Config && idx < MAX_CHANNELS {
@@ -428,7 +414,7 @@ pub async fn run<D: Driver>(mut driver: D) -> ! {
             cx.waker().wake_by_ref();
         }
 
-        // 2. 收包：解码 -> 自动学习上位机 MAC -> 发现请求自动回复 / O(1) 索引投递
+        // 2. 收包：解码 -> 学习上位机 MAC -> 按帧类型投递到控制面或通道队列
         let mut rx_cnt = 0usize;
         while rx_cnt < RX_POLL_BUDGET {
             let Some((rx_tok, _)) = driver.receive(cx) else {
@@ -439,10 +425,7 @@ pub async fn run<D: Driver>(mut driver: D) -> ! {
                     Ok(f) => f,
                     Err(DecodeError::Ignored) => return,
                     Err(DecodeError::BadFrame) => {
-                        STATS.lock(|cell| {
-                            let mut st = cell.borrow_mut();
-                            st.net.bad_frame_cnt = st.net.bad_frame_cnt.wrapping_add(1);
-                        });
+                        with_stats(|st| st.net.bad_frame_cnt = st.net.bad_frame_cnt.wrapping_add(1));
                         return;
                     }
                 };
@@ -450,18 +433,12 @@ pub async fn run<D: Driver>(mut driver: D) -> ! {
                 // 0x88B7 控制面：校验 8B 控制子头与 REQ 角色，按 Write 位学习对端单播 MAC，投入 RX_CONFIG
                 if frame.kind == FrameKind::Config {
                     if frame.payload.len() < CTRL_HDR_LEN {
-                        STATS.lock(|cell| {
-                            let mut st = cell.borrow_mut();
-                            st.net.bad_frame_cnt = st.net.bad_frame_cnt.wrapping_add(1);
-                        });
+                        with_stats(|st| st.net.bad_frame_cnt = st.net.bad_frame_cnt.wrapping_add(1));
                         return;
                     }
                     let ctrl_word = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
                     if (ctrl_word & ROLE_MASK) != ROLE_REQ {
-                        STATS.lock(|cell| {
-                            let mut st = cell.borrow_mut();
-                            st.net.bad_frame_cnt = st.net.bad_frame_cnt.wrapping_add(1);
-                        });
+                        with_stats(|st| st.net.bad_frame_cnt = st.net.bad_frame_cnt.wrapping_add(1));
                         return;
                     }
                     if (ctrl_word & FLAG_WRITE) != 0
@@ -475,8 +452,7 @@ pub async fn run<D: Driver>(mut driver: D) -> ! {
                         Packet::new(frame.src_mac, frame.kind, frame.ch_id, frame.payload)
                     {
                         let accepted = RX_CONFIG.try_send(pkt).is_ok();
-                        STATS.lock(|cell| {
-                            let mut st = cell.borrow_mut();
+                        with_stats(|st| {
                             if accepted {
                                 st.net.cfg_rx_frames = st.net.cfg_rx_frames.wrapping_add(1);
                             } else {
@@ -487,7 +463,7 @@ pub async fn run<D: Driver>(mut driver: D) -> ! {
                     return;
                 }
 
-                // 0x88B5 / 0x88B6 数据面：自动学习对端单播 MAC，并按 1B `ch_id` 进行 O(1) 数组寻址投递
+                // 0x88B5 / 0x88B6 数据面：自动学习对端单播 MAC，并按 1B `ch_id` 投递
                 if is_unicast_mac(frame.src_mac)
                     && PEER_WATCH.try_get().flatten() != Some(frame.src_mac)
                 {
@@ -498,10 +474,7 @@ pub async fn run<D: Driver>(mut driver: D) -> ! {
                 let registered =
                     idx < MAX_CHANNELS && REGISTRY.lock(|c| c.borrow().entries[idx].is_some());
                 if !registered {
-                    STATS.lock(|cell| {
-                        let mut st = cell.borrow_mut();
-                        st.net.rx_drop_cnt = st.net.rx_drop_cnt.wrapping_add(1);
-                    });
+                    with_stats(|st| st.net.rx_drop_cnt = st.net.rx_drop_cnt.wrapping_add(1));
                     return;
                 }
 
@@ -514,8 +487,7 @@ pub async fn run<D: Driver>(mut driver: D) -> ! {
                         overwritten = RX_CHANNELS[idx].try_receive().is_ok();
                     }
                     let accepted = RX_CHANNELS[idx].try_send(pkt).is_ok();
-                    STATS.lock(|cell| {
-                        let mut st = cell.borrow_mut();
+                    with_stats(|st| {
                         if accepted {
                             match frame.kind {
                                 FrameKind::HighPrio => {
@@ -568,8 +540,7 @@ pub async fn run<D: Driver>(mut driver: D) -> ! {
                 );
             });
 
-            STATS.lock(|cell| {
-                let mut st = cell.borrow_mut();
+            with_stats(|st| {
                 let idx = usize::from(pkt.ch_id);
                 let bytes = u64::from(pkt.payload_len);
                 match pkt.kind {

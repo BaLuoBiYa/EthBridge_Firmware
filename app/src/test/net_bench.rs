@@ -76,3 +76,9 @@ pub async fn l2_tx_source_task() -> ! {
         info!("net_bench: source streaming stopped");
     }
 }
+
+pub fn spawn(spawner: embassy_executor::Spawner) {
+    spawner.spawn(l2_echo_task().unwrap());
+    spawner.spawn(l2_rx_sink_task().unwrap());
+    spawner.spawn(l2_tx_source_task().unwrap());
+}

@@ -1,7 +1,5 @@
 //! `0x88B7` 控制面路由与节点管理任务（协议常量与编解码位于 `net::proto`）
 
-#![allow(dead_code)]
-
 use core::cell::RefCell;
 
 use cortex_m::peripheral::SCB;
@@ -13,7 +11,7 @@ use embassy_sync::channel::{Channel, Receiver, Sender};
 use embassy_sync::watch::{self, Watch};
 use embassy_time::{Duration, Instant, Timer};
 
-use crate::net::{self, CH_SYSTEM, MAX_CHANNELS, MAX_PAYLOAD_LEN, MacAddr, Packet, proto::*};
+use crate::net::{self, CH_SYSTEM, MAX_CHANNELS, MAX_PAYLOAD_LEN, Packet, proto::*};
 use crate::task::{led, update};
 
 // =============================================================================
@@ -140,7 +138,7 @@ pub fn subscribe_safe_stop() -> SafeStopReceiver {
 }
 
 /// 获取当前节点运行态快照（可在任意任务中调用）
-pub fn node_state() -> NodeState {
+fn node_state() -> NodeState {
     NODE_STATE.lock(|cell| *cell.borrow())
 }
 
@@ -263,20 +261,17 @@ impl WatchdogState {
 async fn handle_node_req(
     resp_buf: &mut [u8; MAX_PAYLOAD_LEN],
     wdg: &mut WatchdogState,
-    dst_mac: MacAddr,
-    ctrl_word: u16,
-    seq: u32,
+    hdr: CtrlHdr,
     body: &[u8],
-) {
+) -> Result<usize, u8> {
     let body_out = &mut resp_buf[CTRL_HDR_LEN..];
 
-    match ctrl_word & !FLAG_NO_ACK {
+    match hdr.cmd() {
         CTRL_NODE_DISCOVER_GET => {
             if !body.is_empty() {
-                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_BAD_FRAME, 0).await;
-                return;
+                return Err(ERR_BAD_FRAME);
             }
-            let n = encode_node_discover(
+            Ok(encode_node_discover(
                 current_state(),
                 channel_state,
                 |ch_id| {
@@ -284,83 +279,64 @@ async fn handle_node_req(
                         .lock(|cell| cell.borrow()[usize::from(ch_id)].map_or(0, |s| s.cap_flags))
                 },
                 body_out,
-            );
-            send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, n).await;
+            ))
         }
         CTRL_NODE_INFO_GET => {
             if !body.is_empty() {
-                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_BAD_FRAME, 0).await;
-                return;
+                return Err(ERR_BAD_FRAME);
             }
-            let n = encode_node_info(&uid::uid(), body_out);
-            send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, n).await;
+            Ok(encode_node_info(&uid::uid(), body_out))
         }
         CTRL_NODE_HEARTBEAT_SET => {
             if body.len() != 8 {
-                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_BAD_FRAME, 0).await;
-                return;
+                return Err(ERR_BAD_FRAME);
             }
             wdg.feed();
             let uptime_us = Instant::now().as_micros();
             body_out[0..8].copy_from_slice(&uptime_us.to_le_bytes());
             body_out[8..16].copy_from_slice(&body[0..8]);
-            send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, 16).await;
+            Ok(16)
         }
         CTRL_NODE_STATE_GET => {
             if !body.is_empty() {
-                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_BAD_FRAME, 0).await;
-                return;
+                return Err(ERR_BAD_FRAME);
             }
-            let n = node_state().write_body(body_out);
-            send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, n).await;
+            Ok(node_state().write_body(body_out))
         }
         CTRL_NODE_STATE_SET => {
             if body.len() != 4 {
-                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_BAD_FRAME, 0).await;
-                return;
+                return Err(ERR_BAD_FRAME);
             }
             let target = body[0];
             if target == STATE_REBOOT {
                 if body[1..4] != REBOOT_MAGIC {
-                    send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_INVALID_ARG, 0)
-                        .await;
-                    return;
+                    return Err(ERR_INVALID_ARG);
                 }
                 led::set_node_state(STATE_REBOOT);
                 body_out[0..4].copy_from_slice(&[STATE_REBOOT, current_state(), REASON_HOST_CMD, 0]);
-                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, 4).await;
+                hdr.reply(resp_buf, Ok(4)).await;
                 info!("CTRL: reboot requested by host, resetting...");
                 Timer::after_millis(50).await;
                 SCB::sys_reset();
             }
 
-            let Some(new_state) = set_node_state(target, REASON_HOST_CMD) else {
-                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_INVALID_ARG, 0).await;
-                return;
-            };
+            let new_state = set_node_state(target, REASON_HOST_CMD).ok_or(ERR_INVALID_ARG)?;
             if target == STATE_RUN || target == STATE_READY {
                 wdg.feed();
             }
-            let n = new_state.write_body(body_out);
-            send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, n).await;
+            Ok(new_state.write_body(body_out))
         }
         CTRL_NODE_WATCHDOG_GET => {
             if !body.is_empty() {
-                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_BAD_FRAME, 0).await;
-                return;
+                return Err(ERR_BAD_FRAME);
             }
-            let n = wdg.cfg.write_body(body_out);
-            send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, n).await;
+            Ok(wdg.cfg.write_body(body_out))
         }
         CTRL_NODE_WATCHDOG_SET => {
             if body.len() != 8 {
-                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_BAD_FRAME, 0).await;
-                return;
+                return Err(ERR_BAD_FRAME);
             }
-            let Some(next_cfg) = WatchdogConfig::from_body(body) else {
-                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_INVALID_ARG, 0).await;
-                return;
-            };
+            let next_cfg = WatchdogConfig::from_body(body).ok_or(ERR_INVALID_ARG)?;
             wdg.cfg = next_cfg;
             if wdg.cfg.timeout_ms > 0 {
                 wdg.feed();
@@ -369,28 +345,76 @@ async fn handle_node_req(
                 "CTRL: watchdog updated timeout={}ms on_timeout={} on_link_down={}",
                 wdg.cfg.timeout_ms, wdg.cfg.on_timeout, wdg.cfg.on_link_down
             );
-            let n = wdg.cfg.write_body(body_out);
-            send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, n).await;
+            Ok(wdg.cfg.write_body(body_out))
         }
         CTRL_NODE_NET_STATS_GET => {
             if !body.is_empty() {
-                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_BAD_FRAME, 0).await;
-                return;
+                return Err(ERR_BAD_FRAME);
             }
-            let n = net::net_stats().write_le_bytes(body_out);
-            send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, n).await;
+            Ok(net::net_stats().write_le_bytes(body_out))
         }
         CTRL_NODE_NET_STATS_SET => {
             if !body.is_empty() {
-                send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_BAD_FRAME, 0).await;
-                return;
+                return Err(ERR_BAD_FRAME);
             }
             net::reset_net_stats();
-            send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, STATUS_OK, 0).await;
+            Ok(0)
         }
-        _ => {
-            send_reply(resp_buf, dst_mac, CH_SYSTEM, ctrl_word, seq, ERR_UNSUPPORTED, 0).await;
+        _ => Err(ERR_UNSUPPORTED),
+    }
+}
+
+fn handle_ch_req(hdr: CtrlHdr, body: &[u8], body_out: &mut [u8]) -> Result<usize, u8> {
+    if net::channel_desc(hdr.ch_id).is_none() {
+        return Err(ERR_UNKNOWN_CH);
+    }
+    match hdr.cmd() {
+        CTRL_CH_STATE_GET => {
+            if !body.is_empty() {
+                return Err(ERR_BAD_FRAME);
+            }
+            let st = CH_STATES.lock(|cell| cell.borrow()[usize::from(hdr.ch_id)]);
+            body_out[0..4].copy_from_slice(&[st.curr, st.prev, 0, 0]);
+            Ok(4)
         }
+        CTRL_CH_STATE_SET => {
+            if body.len() != 4 {
+                return Err(ERR_BAD_FRAME);
+            }
+            let (curr, prev) = set_channel_state(hdr.ch_id, body[0]).ok_or(ERR_INVALID_ARG)?;
+            body_out[0..4].copy_from_slice(&[curr, prev, 0, 0]);
+            Ok(4)
+        }
+        CTRL_CH_FLUSH_SET => {
+            if body.len() != 4 {
+                return Err(ERR_BAD_FRAME);
+            }
+            let dir = body[0];
+            if dir == 0 || (dir & !FLUSH_DIR_BOTH) != 0 {
+                return Err(ERR_INVALID_ARG);
+            }
+            let purged = net::flush_channel(
+                hdr.ch_id,
+                (dir & FLUSH_DIR_RX) != 0,
+                (dir & FLUSH_DIR_TX) != 0,
+            );
+            body_out[0..4].copy_from_slice(&purged.to_le_bytes());
+            Ok(4)
+        }
+        CTRL_CH_STATS_GET => {
+            if !body.is_empty() {
+                return Err(ERR_BAD_FRAME);
+            }
+            Ok(net::channel_stats(hdr.ch_id).write_le_bytes(body_out))
+        }
+        CTRL_CH_STATS_SET => {
+            if !body.is_empty() {
+                return Err(ERR_BAD_FRAME);
+            }
+            net::reset_channel_stats(hdr.ch_id);
+            Ok(0)
+        }
+        _ => Err(ERR_UNSUPPORTED),
     }
 }
 
@@ -399,151 +423,50 @@ async fn dispatch_packet(
     wdg: &mut WatchdogState,
     pkt: Packet,
 ) {
-    let payload = pkt.payload();
-    if payload.len() < CTRL_HDR_LEN {
+    let Some((hdr, body)) = CtrlHdr::parse(&pkt) else {
+        return;
+    };
+    if !hdr.is_req() {
         return;
     }
-
-    let ctrl_word = u16::from_le_bytes([payload[0], payload[1]]);
-    if (ctrl_word & ROLE_MASK) != ROLE_REQ {
-        return;
-    }
-
-    let seq = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-    let ch_id = pkt.ch_id();
-    let src_mac = pkt.src_mac();
-    let group = ((ctrl_word >> 8) & 0x0F) as u8;
 
     update::notify_host_activity();
 
-    match group {
+    match hdr.group() {
         GROUP_NODE => {
-            if ch_id != CH_SYSTEM {
-                send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_INVALID_ARG, 0).await;
-                return;
-            }
-            handle_node_req(
-                resp_buf,
-                wdg,
-                src_mac,
-                ctrl_word,
-                seq,
-                &payload[CTRL_HDR_LEN..],
-            )
-            .await;
+            let res = if hdr.ch_id != CH_SYSTEM {
+                Err(ERR_INVALID_ARG)
+            } else {
+                handle_node_req(resp_buf, wdg, hdr, body).await
+            };
+            hdr.reply(resp_buf, res).await;
         }
         GROUP_CH => {
-            if net::channel_desc(ch_id).is_none() {
-                send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_UNKNOWN_CH, 0).await;
-                return;
-            }
-            let body = &payload[CTRL_HDR_LEN..];
-            let body_out = &mut resp_buf[CTRL_HDR_LEN..];
-            match ctrl_word & !FLAG_NO_ACK {
-                CTRL_CH_STATE_GET => {
-                    if !body.is_empty() {
-                        send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_BAD_FRAME, 0)
-                            .await;
-                        return;
-                    }
-                    let st = CH_STATES.lock(|cell| cell.borrow()[usize::from(ch_id)]);
-                    body_out[0..4].copy_from_slice(&[st.curr, st.prev, 0, 0]);
-                    send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, STATUS_OK, 4).await;
-                }
-                CTRL_CH_STATE_SET => {
-                    if body.len() != 4 {
-                        send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_BAD_FRAME, 0)
-                            .await;
-                        return;
-                    }
-                    let Some((curr, prev)) = set_channel_state(ch_id, body[0]) else {
-                        send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_INVALID_ARG, 0)
-                            .await;
-                        return;
-                    };
-                    body_out[0..4].copy_from_slice(&[curr, prev, 0, 0]);
-                    send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, STATUS_OK, 4).await;
-                }
-                CTRL_CH_FLUSH_SET => {
-                    if body.len() != 4 {
-                        send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_BAD_FRAME, 0)
-                            .await;
-                        return;
-                    }
-                    let dir = body[0];
-                    if dir == 0 || (dir & !FLUSH_DIR_BOTH) != 0 {
-                        send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_INVALID_ARG, 0)
-                            .await;
-                        return;
-                    }
-                    let purged = net::flush_channel(
-                        ch_id,
-                        (dir & FLUSH_DIR_RX) != 0,
-                        (dir & FLUSH_DIR_TX) != 0,
-                    );
-                    body_out[0..4].copy_from_slice(&purged.to_le_bytes());
-                    send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, STATUS_OK, 4).await;
-                }
-                CTRL_CH_STATS_GET => {
-                    if !body.is_empty() {
-                        send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_BAD_FRAME, 0)
-                            .await;
-                        return;
-                    }
-                    let n = net::channel_stats(ch_id).write_le_bytes(body_out);
-                    send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, STATUS_OK, n).await;
-                }
-                CTRL_CH_STATS_SET => {
-                    if !body.is_empty() {
-                        send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_BAD_FRAME, 0)
-                            .await;
-                        return;
-                    }
-                    net::reset_channel_stats(ch_id);
-                    send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, STATUS_OK, 0).await;
-                }
-                _ => {
-                    send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_UNSUPPORTED, 0).await;
-                }
-            }
+            let res = handle_ch_req(hdr, body, &mut resp_buf[CTRL_HDR_LEN..]);
+            hdr.reply(resp_buf, res).await;
         }
         GROUP_CFG => {
-            if ch_id == CH_SYSTEM {
-                match ctrl_word & !FLAG_NO_ACK {
+            let err = if hdr.ch_id == CH_SYSTEM {
+                match hdr.cmd() {
                     CTRL_CFG_BLOCK_GET | CTRL_CFG_BLOCK_SET => {
-                        if OTA_CFG_CH.try_send(pkt).is_err() {
-                            send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_BUSY_STATE, 0)
-                                .await;
-                        }
+                        OTA_CFG_CH.try_send(pkt).err().map(|_| ERR_BUSY_STATE)
                     }
-                    _ => {
-                        send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_UNSUPPORTED, 0)
-                            .await;
-                    }
+                    _ => Some(ERR_UNSUPPORTED),
                 }
-                return;
-            }
-
-            if net::channel_desc(ch_id).is_none() {
-                send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_UNKNOWN_CH, 0).await;
-                return;
-            }
-
-            let handler = CFG_HANDLERS.lock(|cell| cell.borrow()[usize::from(ch_id)]);
-            match handler {
-                Some(slot) => {
-                    if slot.tx.try_send(pkt).is_err() {
-                        send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_BUSY_STATE, 0)
-                            .await;
-                    }
+            } else if net::channel_desc(hdr.ch_id).is_none() {
+                Some(ERR_UNKNOWN_CH)
+            } else {
+                match CFG_HANDLERS.lock(|cell| cell.borrow()[usize::from(hdr.ch_id)]) {
+                    Some(slot) => slot.tx.try_send(pkt).err().map(|_| ERR_BUSY_STATE),
+                    None => Some(ERR_UNSUPPORTED),
                 }
-                None => {
-                    send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_UNSUPPORTED, 0).await;
-                }
+            };
+            if let Some(code) = err {
+                hdr.reply(resp_buf, Err(code)).await;
             }
         }
         _ => {
-            send_reply(resp_buf, src_mac, ch_id, ctrl_word, seq, ERR_UNSUPPORTED, 0).await;
+            hdr.reply(resp_buf, Err(ERR_UNSUPPORTED)).await;
         }
     }
 }

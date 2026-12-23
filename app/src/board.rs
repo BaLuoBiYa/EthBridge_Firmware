@@ -10,7 +10,6 @@ use embassy_stm32::{
     eth::{self, Ethernet, GenericPhy, PacketQueue, Sma},
     exti::{self, ExtiInput},
     gpio::{Level, Output, OutputType, Pull, Speed},
-    i2s::{self, I2S},
     interrupt,
     mode::{Async, Blocking},
     ospi::{self, Ospi},
@@ -74,7 +73,6 @@ where
     Irqs: interrupt::typelevel::Binding<T::IT0Interrupt, can::IT0InterruptHandler<T>>
         + interrupt::typelevel::Binding<T::IT1Interrupt, can::IT1InterruptHandler<T>>,
 {
-    #[allow(dead_code)]
     pub fn make_configurator(&mut self) -> CanConfigurator<'_> {
         CanConfigurator::new(
             self.peri.reborrow(),
@@ -82,11 +80,6 @@ where
             self.tx.reborrow(),
             Irqs,
         )
-    }
-
-    #[allow(dead_code)]
-    pub fn into_configurator(self) -> CanConfigurator<'static> {
-        CanConfigurator::new(self.peri, self.rx, self.tx, Irqs)
     }
 }
 
@@ -243,7 +236,6 @@ bind_interrupts!(pub struct Irqs {
     USART6 => usart::InterruptHandler<peripherals::USART6>;
     UART4 => usart::InterruptHandler<peripherals::UART4>;
     UART5 => usart::InterruptHandler<peripherals::UART5>;
-    GPDMA1_CHANNEL0 => dma::InterruptHandler<peripherals::GPDMA1_CH0>;
     GPDMA1_CHANNEL1 => dma::InterruptHandler<peripherals::GPDMA1_CH1>;
     GPDMA1_CHANNEL3 => dma::InterruptHandler<peripherals::GPDMA1_CH3>;
     GPDMA1_CHANNEL4 => dma::InterruptHandler<peripherals::GPDMA1_CH4>;
@@ -256,15 +248,18 @@ bind_interrupts!(pub struct Irqs {
 });
 
 /// 板级外设与引脚集合，所有驱动均持有 `'static` 生命周期，便于直接拆分移交至各异步任务。
-#[allow(dead_code)]
 pub struct Board {
-    // GPIO 输出
+    // GPIO 输出（保持持有以维持引脚电平）
+    #[allow(dead_code)]
     pub en_amp: Output<'static>,
     pub en_pc: Output<'static>,
+    #[allow(dead_code)]
     pub sw_nrst: Output<'static>,
+    #[allow(dead_code)]
     pub cat_nrst: Output<'static>,
 
-    // 外部中断输入 (EXTI)
+    // 外部中断输入 (EXTI，EtherCAT 预留)
+    #[allow(dead_code)]
     pub cat_irq: ExtiInput<'static, Async>,
 
     // 通信与外设驱动 (均已启用异步 DMA / 中断驱动)
@@ -275,8 +270,8 @@ pub struct Board {
     pub usart6: Uart<'static, Async>,
     pub uart4: Uart<'static, Async>,
     pub uart5: Uart<'static, Async>,
+    #[allow(dead_code)]
     pub octospi1: Ospi<'static, peripherals::OCTOSPI1, Blocking>,
-    pub i2s2: I2S<'static, u16>,
     pub ws2812_pwm: SimplePwm<'static, peripherals::TIM2>,
     pub ws2812_dma: Peri<'static, peripherals::GPDMA1_CH1>,
 }
@@ -337,7 +332,6 @@ pub fn init() -> Board {
     enable_icache();
 
     let eth_queue = singleton!(: PacketQueue<8, 8> = PacketQueue::new()).unwrap();
-    let i2s_buf = singleton!(: [u16; 256] = [0u16; 256]).unwrap();
 
     let fdcan1 = Fdcan1Hw {
         peri: p.FDCAN1,
@@ -350,10 +344,6 @@ pub fn init() -> Board {
         rx: p.PB5,
         tx: p.PB6,
     };
-
-    let mut i2s2_config = i2s::Config::default();
-    i2s2_config.frequency = Hertz(8_000);
-    i2s2_config.master_clock = false;
 
     let ws2812_ch1 = PwmPin::new(p.PA0, OutputType::PushPull);
 
@@ -452,17 +442,6 @@ pub fn init() -> Board {
             )
         },
 
-        i2s2: I2S::new_txonly_nomck(
-            p.SPI2,
-            p.PC3,
-            p.PA11,
-            p.PA12,
-            p.GPDMA1_CH0,
-            i2s_buf,
-            Irqs,
-            i2s2_config,
-        ),
-
         ws2812_pwm: SimplePwm::new(
             p.TIM2,
             Some(ws2812_ch1),
@@ -495,16 +474,6 @@ fn clock_config() -> Config {
         divr: None,
     });
 
-    // PLL2: 25 MHz / 25 * 250 = 250 MHz VCO -> PLL2P = 125 MHz (I2S2/SPI2)
-    config.rcc.pll2 = Some(Pll {
-        source: PllSource::HSE,
-        prediv: PllPreDiv::DIV25,
-        mul: PllMul::MUL250,
-        divp: Some(PllDiv::DIV2),
-        divq: Some(PllDiv::DIV2),
-        divr: Some(PllDiv::DIV2),
-    });
-
     // 总线时钟: SYSCLK = HCLK = APB1 = APB2 = APB3 = 250 MHz
     config.rcc.sys = Sysclk::PLL1_P;
     config.rcc.voltage_scale = VoltageScale::Scale0;
@@ -515,7 +484,6 @@ fn clock_config() -> Config {
 
     // 外设内核时钟多路复用 (Mux)
     config.rcc.mux.fdcan12sel = mux::Fdcansel::PLL1_Q; // 100 MHz (满足 5 Mbps CAN-FD BRS + TDC 精度要求)
-    config.rcc.mux.spi2sel = mux::Spi2sel::PLL2_P; // 125 MHz (I2S2)
     config.rcc.mux.octospi1sel = mux::Octospisel::HCLK4; // 250 MHz
     config.rcc.mux.usart1sel = mux::Usart1sel::PCLK2; // 250 MHz
     config.rcc.mux.usart6sel = mux::Usartsel::PCLK1; // 250 MHz

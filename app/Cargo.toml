@@ -18,7 +18,7 @@ can-test = []
 lan9252-test = []
 
 [dependencies]
-boot-meta.workspace = true
+boot-meta = { workspace = true, features = ["h5-flash"] }
 cortex-m.workspace = true
 cortex-m-rt.workspace = true
 defmt.workspace = true
